@@ -173,6 +173,39 @@ class J700FirmwareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match factory"):
             self.extract()
 
+    def test_four_file_oca2_wcal_and_tamper_rejection(self):
+        body = struct.pack(">HHI", 0x1001, 12, 16) + bytes(range(8))
+        oca2 = (
+            b"BLOB"
+            + struct.pack(">IHHI", 36, 12, 1, 0)
+            + struct.pack(">HHIIII", 0x1001, 12, 36, len(body), sum(body), 0)
+            + body
+        )
+        wcal = b"BLOB" + bytes(12)
+        factory = b"synthetic-local-BWC2" + bytes(80) + b"synthetic-rf!!!!" + oca2 + wcal
+        write(self.saved, "factory/BWC2-fixture", factory)
+        self.metadata["factory_sha256"] = digest(factory)
+        oca2_name = f"mediatek/mt7932/oca2-{self.address}.bin"
+        wcal_name = f"mediatek/mt7932/wcal-{self.address}.bin"
+        write(self.saved, oca2_name, oca2)
+        write(self.saved, wcal_name, wcal)
+        self.metadata["calibration"].extend([
+            {"name": oca2_name, "sha256": digest(oca2)},
+            {"name": wcal_name, "sha256": digest(wcal)},
+        ])
+        self.extract()
+        with tarfile.open(self.dest / "firmware.tar") as archive:
+            files = {member.name: archive.extractfile(member).read() for member in archive}
+        self.assertEqual(files[oca2_name], oca2)
+        self.assertEqual(files[wcal_name], wcal)
+
+        # Tampered OCA2 checksum (even with updated metadata digest) must fail
+        bad_oca2 = oca2[:-1] + bytes([oca2[-1] ^ 1])
+        write(self.saved, oca2_name, bad_oca2)
+        self.metadata["calibration"][2]["sha256"] = digest(bad_oca2)
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            self.extract()
+
     def test_missing_calibration_and_ambiguous_factory_rejected(self):
         self.metadata["calibration"].pop()
         with self.assertRaisesRegex(ValueError, "Missing or duplicate"):
