@@ -29,7 +29,7 @@ def tar_files(path):
 class SwiftHandoffTests(unittest.TestCase):
     def test_swift_and_linux_firmware_match(self):
         root = Path(os.environ["GRAVITY_FIRMWARE_COMPAT_FIXTURES"])
-        for machine in ("j700", "j773g"):
+        for machine in ("j700", "j773g", "j713"):
             with self.subTest(machine=machine), tempfile.TemporaryDirectory() as temp:
                 fixture, output = root / machine, Path(temp)
                 context = nullcontext()
