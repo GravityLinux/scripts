@@ -1,5 +1,5 @@
 include Makefile LICENSE README.md
-include gravity-fwextract gravity-fwupdate gravity-diagnose functions.sh
+include gravity-fwextract gravity-beatdrop-extract gravity-fwupdate gravity-diagnose functions.sh
 include update-m1n1 update-grub first-boot
 graft docs
 graft tests

@@ -48,12 +48,22 @@ VENDORFW="$test_dir/vendorfw" \
 VENDORFWTMP="$test_dir/vendorfw-tmp" \
 FWEXTRACT="$base/tests/fake-fwextract" \
 GRAVITY_MACHINE=j700 \
+GRAVITY_ACOUSTIC_ID=44 \
+BEATDROP_OUT="$test_dir/beatdropd" \
 TEST_MACHINE=j700 \
 TEST_LOG="$test_dir/neo-arguments" \
     sh "$base/gravity-fwupdate"
 grep -qx -- 'j700' "$test_dir/neo-arguments"
+grep -qx -- '--beatdrop-out' "$test_dir/neo-arguments"
+grep -qx -- "$test_dir/beatdropd" "$test_dir/neo-arguments"
+grep -qx -- '--acoustic-id' "$test_dir/neo-arguments"
+grep -qx -- '44' "$test_dir/neo-arguments"
+grep -qx -- '--fetch-apple' "$test_dir/neo-arguments"
 
 . "$base/functions.sh"
+mkdir -p "$test_dir/dt/chosen"
+printf '\000\000\000,' > "$test_dir/dt/chosen/apple,acoustic-id"
+test "$(get_acoustic_id "$test_dir/dt")" = "44"
 for product in j700 j773g j616c; do
     printf 'apple,%s\0apple,t8140\0apple,arm-platform\0' "$product" > "$test_dir/compatible"
     test "$(get_firmware_machine "$test_dir/compatible")" = "$product"

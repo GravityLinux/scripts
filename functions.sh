@@ -15,6 +15,28 @@ get_firmware_machine() {
     printf '%s\n' "$machine"
 }
 
+get_acoustic_id() {
+    dt_root=${1:-/proc/device-tree}
+    for rel in \
+        chosen/apple,acoustic-id \
+        audio/acoustic-id \
+        arm-io/mca-switch/acoustic-id \
+        arm-io/aop/aop-audio/acoustic-id \
+        product/audio/acoustic-id \
+        acoustic-id
+    do
+        p="$dt_root/$rel"
+        if [ -r "$p" ] && [ "$(wc -c < "$p")" -eq 4 ]; then
+            set -- $(od -An -tu1 "$p")
+            if [ "$#" -eq 4 ]; then
+                printf '%u\n' "$(( ($1 << 24) | ($2 << 16) | ($3 << 8) | $4 ))"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
 # NOTE: These functions are used in the initramfs, so they must be ash/busybox compatible!
 
 info() {

@@ -13,6 +13,10 @@ unset PYTHON
 : "${PYTHON:=/usr/bin/python3}"
 : "${FWEXTRACT:=gravity-fwextract}"
 : "${GRAVITY_MACHINE:=}"
+: "${BEATDROP_OUT:=/var/lib/beatdropd}"
+: "${BEATDROP_EXTRACT:=auto}"
+: "${BEATDROP_FETCH_APPLE:=1}"
+: "${GRAVITY_ACOUSTIC_ID:=}"
 
 if [ -e "$(dirname "$0")"/functions.sh ]; then
     . "$(dirname "$0")"/functions.sh
@@ -58,8 +62,20 @@ rm -rf "$VENDORFWTMP" "$VENDORFW.new"
 mkdir -p "$VENDORFWTMP"
 
 echo "Upgrading vendor firmware package"
-"$FWEXTRACT" "$GRAVITYFW" "$VENDORFWTMP" \
+set -- "$GRAVITYFW" "$VENDORFWTMP" \
     --machine "$GRAVITY_MACHINE" --open-firmware /usr/lib/firmware
+if [ "$BEATDROP_EXTRACT" != "0" ]; then
+    if [ -z "$GRAVITY_ACOUSTIC_ID" ]; then
+        GRAVITY_ACOUSTIC_ID=$(get_acoustic_id) || GRAVITY_ACOUSTIC_ID=
+    fi
+    if [ -n "$GRAVITY_ACOUSTIC_ID" ] && [ -n "$BEATDROP_OUT" ]; then
+        set -- "$@" --beatdrop-out "$BEATDROP_OUT" --acoustic-id "$GRAVITY_ACOUSTIC_ID"
+        if [ "$BEATDROP_FETCH_APPLE" = "1" ]; then
+            set -- "$@" --fetch-apple
+        fi
+    fi
+fi
+"$FWEXTRACT" "$@"
 mv "${VENDORFWTMP}" "$VENDORFW".new
 if [ -e "$VENDORFW" ]; then
     rm -rf "$VENDORFW.old"

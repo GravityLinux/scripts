@@ -4,11 +4,14 @@ import pathlib
 import subprocess
 import tempfile
 
+from .beatdrop import extract_beatdrop_configs
 from .core import FWPackage
 from .profiles import available_profiles, collect
 
 
-def update_firmware(source, dest, machine=None, open_firmware=None):
+def update_firmware(source, dest, machine=None, open_firmware=None,
+                    beatdrop_out=None, acoustic_id=None, macos_root=None,
+                    fetch_apple=False, apple_ota_url=None):
     raw_fw = source.joinpath("all_firmware.tar.gz")
     if not raw_fw.exists():
         raise FileNotFoundError(f"Could not find {raw_fw}")
@@ -33,6 +36,15 @@ def update_firmware(source, dest, machine=None, open_firmware=None):
         dest.mkdir(parents=True, exist_ok=True)
         with FWPackage(dest) as package:
             collect(machine, raw, source, package, open_firmware)
+        if beatdrop_out is not None:
+            extract_beatdrop_configs(
+                output_dir=beatdrop_out,
+                acoustic_id=acoustic_id,
+                raw_dir=raw,
+                macos_root=macos_root,
+                fetch_apple=fetch_apple,
+                apple_ota_url=apple_ota_url,
+            )
 
 
 def main():
@@ -48,9 +60,24 @@ def main():
                         help='machine product number')
     parser.add_argument('--open-firmware', type=pathlib.Path,
                         help='root containing open firmware to add')
+    parser.add_argument('--beatdrop-out', type=pathlib.Path,
+                        help='output directory for compiled beatdropd speaker JSON configs')
+    parser.add_argument('--acoustic-id', type=int,
+                        help='override acoustic-id when compiling beatdropd speaker configs')
+    parser.add_argument('--macos-root', type=pathlib.Path,
+                        help='local macOS System root for beatdropd tuning fallback')
+    parser.add_argument('--fetch-apple', action='store_true',
+                        help='fetch missing beatdropd tunings via HTTP Range from Apple OTA CDN')
+    parser.add_argument('--apple-ota-url',
+                        help='explicit Apple OTA ZIP URL for beatdropd tuning fallback')
     args = parser.parse_args()
     update_firmware(args.source, args.dest, machine=args.machine,
-                    open_firmware=args.open_firmware)
+                    open_firmware=args.open_firmware,
+                    beatdrop_out=args.beatdrop_out,
+                    acoustic_id=args.acoustic_id,
+                    macos_root=args.macos_root,
+                    fetch_apple=args.fetch_apple,
+                    apple_ota_url=args.apple_ota_url)
 
 
 if __name__ == "__main__":

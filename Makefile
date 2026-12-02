@@ -42,6 +42,7 @@ endif
 install-firmware:
 	install -d "$(DESTDIR)$(FIRMWARE_BIN_DIR)"
 	install -m0755 gravity-fwextract "$(DESTDIR)$(FIRMWARE_BIN_DIR)/gravity-fwextract"
+	install -m0755 gravity-beatdrop-extract "$(DESTDIR)$(FIRMWARE_BIN_DIR)/gravity-beatdrop-extract"
 	@for module in $(FIRMWARE_MODULES); do \
 		install -d "$(DESTDIR)$(PYTHON_SITE_PACKAGES)/$$(dirname "$$module")"; \
 		install -m0644 "$$module" "$(DESTDIR)$(PYTHON_SITE_PACKAGES)/$$module" || exit; \
@@ -49,6 +50,7 @@ install-firmware:
 
 uninstall-firmware:
 	rm -f "$(DESTDIR)$(FIRMWARE_BIN_DIR)/gravity-fwextract"
+	rm -f "$(DESTDIR)$(FIRMWARE_BIN_DIR)/gravity-beatdrop-extract"
 	rm -rf "$(DESTDIR)$(PYTHON_SITE_PACKAGES)/gravity_firmware"
 
 install: all

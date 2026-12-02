@@ -10,5 +10,10 @@ setup(
     license="MIT",
     python_requires=">=3.9",
     packages=find_packages(include=["gravity_firmware", "gravity_firmware.*"]),
-    entry_points={"console_scripts": ["gravity-fwextract = gravity_firmware.update:main"]},
+    entry_points={
+        "console_scripts": [
+            "gravity-fwextract = gravity_firmware.update:main",
+            "gravity-beatdrop-extract = gravity_firmware.beatdrop:main",
+        ]
+    },
 )
