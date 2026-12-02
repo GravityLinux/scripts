@@ -21,7 +21,7 @@ depends() {
 
 # called by dracut
 installkernel() {
-    instmods apple-mailbox nvme-apple vfat
+    instmods apple-mailbox nvme-apple vfat nls_ascii nls_cp437
 }
 
 # called by dracut

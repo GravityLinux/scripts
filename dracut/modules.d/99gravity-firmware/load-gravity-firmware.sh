@@ -13,29 +13,38 @@ if [ ! -e /proc/device-tree/chosen/gravity,efi-system-partition ]; then
     return 0
 fi
 
-info ":: Gravity: Triggering early load of NVMe modules..."
-modprobe apple-mailbox
-modprobe nvme-apple
+info ":: Gravity: Triggering early load of NVMe and filesystem modules..."
+modprobe apple-mailbox 2>/dev/null || true
+modprobe nvme-apple 2>/dev/null || true
+modprobe vfat 2>/dev/null || true
 
+info ":: Gravity: Waiting for System ESP and unpacking vendor firmware into initramfs..."
+
+VENDORFW="/run/.system-efi/vendorfw/"
+mounted=0
 for i in $(seq 0 50); do
-    [ -e /sys/bus/platform/drivers/nvme-apple/*.nvme/nvme/nvme*/nvme*n1/ ] && break
+    if [ "$i" -eq 50 ]; then
+        if (
+            . /usr/share/gravity-scripts/functions.sh
+            mount_sys_esp /run/.system-efi
+        ); then
+            mounted=1
+            break
+        fi
+    elif (
+        . /usr/share/gravity-scripts/functions.sh
+        mount_sys_esp /run/.system-efi
+    ) >/dev/null 2>&1; then
+        mounted=1
+        break
+    fi
     sleep 0.1
 done
 
-if [ ! -e /sys/bus/platform/drivers/nvme-apple/*.nvme/nvme/nvme*/nvme*n1/ ]; then
-    warn ":: Gravity: Timed out waiting for NVMe device"
+if [ "$mounted" -ne 1 ]; then
+    warn ":: Gravity: Timed out mounting System ESP for vendor firmware"
     return 1
 fi
-
-# If the above exists, hopefully the /dev device exists and this will work
-info ":: Gravity: Unpacking vendor firmware into initramfs..."
-
-VENDORFW="/run/.system-efi/vendorfw/"
-
-(
-    . /usr/share/gravity-scripts/functions.sh
-    mount_sys_esp /run/.system-efi
-)
 
 if [ ! -e "$VENDORFW/firmware.cpio" ]; then
     warn ":: Gravity: Vendor firmware not found in ESP."

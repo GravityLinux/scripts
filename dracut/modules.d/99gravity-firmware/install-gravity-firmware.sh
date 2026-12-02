@@ -3,6 +3,11 @@
 
 type getarg > /dev/null 2>&1 || . /lib/dracut-lib.sh
 
+if [ ! -d /vendorfw ]; then
+    warn ":: Gravity: Vendor firmware was not unpacked in initramfs!"
+    return 1
+fi
+
 info ":: Gravity: Installing vendor firmware to root filesystem..."
 if [ ! -d /sysroot/lib/firmware/vendor ]; then
     warn ":: Gravity: Vendor firmware directory missing on the root filesystem!"
