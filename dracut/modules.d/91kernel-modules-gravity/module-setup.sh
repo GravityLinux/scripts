@@ -46,4 +46,7 @@ installkernel() {
 
     # For DPTX and HDMI displays
     hostonly='' instmods mux-apple-display-crossbar phy-apple-dptx
+
+    # For MacBook Pro SDXC reader (GL9755 on J604/J614/J616)
+    hostonly='' instmods sdhci-pci
 }
