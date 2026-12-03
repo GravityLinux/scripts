@@ -540,15 +540,22 @@ def compile_graph_plan(aid_dir, aid, strip_variant="builtin_speaker_out_general.
 def _extract_norm(pm):
     sc_en = int(round(pm.get(10, 1)))
     sc_hp = float(pm.get(11, 80.0)) if sc_en else 20.0
+    sc_lp_en = int(round(pm.get(39, 0)))
+    sc_lp = float(pm.get(41, 15000.0)) if sc_lp_en else 0.0
+    use_dn_rat = bool(int(round(pm.get(37, 0))))
+    dn_rat = float(pm.get(38, 1.0)) if use_dn_rat else 0.0
     la_samp = min(144, max(0, int(round(pm.get(6, 3.0) * SR / 1000.0))))
     return {
         "type": "norm",
         "lookahead_samples": la_samp,
         "sidechain_hpf_hz": max(20.0, sc_hp),
+        "sidechain_lpf_hz": max(0.0, sc_lp),
         "target_lkfs": float(pm.get(2, -12.0)),
         "max_gain_db": float(pm.get(4, 8.0)),
         "upwards_range_db": float(pm.get(9, 0.0)),
         "downwards_range_db": float(pm.get(5, 0.0)),
+        "use_downward_ratio": use_dn_rat,
+        "downward_ratio": max(0.0, dn_rat),
         "expected_reset_lkfs": float(pm.get(28, -18.0)),
         "algo_version": int(round(pm.get(13, 3))),
         "input_gain_db": float(pm.get(55, 0.0)),
@@ -574,9 +581,9 @@ def _extract_virt_bass(pm, in_ch=2):
         "wet_lo_order": int(round(lo_ord)),
         "wet_hi_order": int(round(pm.get(5, 4.0))),
         "harmonic_gain_db": float(pm.get(7, -15.0)),
-        "low_end_blend_db": float(pm.get(8, 0.0)),
+        "low_end_blend_db": float(min(0.0, max(-100.0, pm.get(8, 0.0)))),
         "alc_enabled": bool(int(round(pm.get(0, 1)))),
-        "nld_type": int(round(pm.get(1, 3))),
+        "nld_type": int(round(pm.get(9, 3))),
         "dry_delay_samples": dry_delay,
         "input_gain_db": float(pm.get(13, 0.0)),
         "output_gain_db": float(pm.get(14, 0.0)),
@@ -632,7 +639,7 @@ def _extract_tone_bank(pm, n_ch, morph_from_taper_db=False):
             continue
 
         morph_points = []
-        for abase in range(516, 606, 10):
+        for abase in range(516, 616, 10):
             tgt = int(round(pm.get(abase, -1)))
             ast = int(round(pm.get(abase + 1, 0)))
             if tgt == slot and ast == 2:
@@ -712,8 +719,13 @@ def _extract_xtc(pm, ap):
         spec_ll = [m_resp[k] * ((w11[k] if k < len(w11) else 0.0j) - 1.0) for k in range(half_n)]
         td_rl = _roll_slice(_irfft(spec_rl), delay, n_fir)
         td_ll = _roll_slice(_irfft(spec_ll), delay, n_fir)
-        hrl = [round(float(td_rl[i] * win[i] * trim), 12) for i in range(n_fir)]
-        hll_raw = [float((mix * td_ll[i] * win[i]) * trim) for i in range(n_fir)]
+        win_sum = max(sum(win), 1e-12)
+        hrl_w = [float(td_rl[i] * win[i] * trim) for i in range(n_fir)]
+        dc_rl = sum(hrl_w)
+        hrl = [round(hrl_w[i] - dc_rl * (win[i] / win_sum), 12) for i in range(n_fir)]
+        hll_w = [float((mix * td_ll[i] * win[i]) * trim) for i in range(n_fir)]
+        dc_ll = sum(hll_w)
+        hll_raw = [hll_w[i] - dc_ll * (win[i] / win_sum) for i in range(n_fir)]
         hll_raw[delay] += trim
         hll = [round(v, 12) for v in hll_raw]
     return {
@@ -768,11 +780,31 @@ def _extract_var_eq(ap):
     }
 
 
+def _bspline3_eval(ctrl, t):
+    """Evaluate a uniform cubic B-spline with 7 control points at t in [0, 4]."""
+    seg = min(3, max(0, int(math.floor(t))))
+    u = t - seg
+    u2 = u * u
+    u3 = u2 * u
+    b0 = ((1.0 - u) ** 3) / 6.0
+    b1 = (3.0 * u3 - 6.0 * u2 + 4.0) / 6.0
+    b2 = (-3.0 * u3 + 3.0 * u2 + 3.0 * u + 1.0) / 6.0
+    b3 = u3 / 6.0
+    return b0 * ctrl[seg] + b1 * ctrl[seg + 1] + b2 * ctrl[seg + 2] + b3 * ctrl[seg + 3]
+
+
 def _extract_volt(pm):
-    vt_off = pm.get(5, 0.0) + pm.get(3075, 0.0)
+    pre_gain = float(pm.get(5, 0.0))
+    offs = [float(pm.get(3072 + k, 0.0)) for k in range(5)]
+    ctrl = [offs[0], offs[0], offs[1], offs[2], offs[3], offs[4], offs[4]]
+    curve = []
+    for i in range(17):
+        base = float(pm.get(1024 + i, -63.5 + i * 3.96875))
+        spline_off = _bspline3_eval(ctrl, i / 4.0)
+        curve.append(round(base + pre_gain + spline_off, 6))
     return {
         "type": "volume_taper",
-        "curve_db": [float(pm.get(1024 + i, -63.5 + i * 3.96875) + vt_off) for i in range(17)],
+        "curve_db": curve,
     }
 
 
@@ -910,6 +942,49 @@ def _resolve_prop_plist(aid_dir, raw_path):
     return None
 
 
+def _compute_band_spl_offset_db(ir_bytes, gain_v, f_lo, f_hi):
+    """Mean acoustic SPL sensitivity (dB SPL at 0 dBFS RMS) over [f_lo, f_hi] Hz from a float32 Pa/V IR."""
+    if not ir_bytes or len(ir_bytes) < 4:
+        return None
+    n = len(ir_bytes) // 4
+    h = struct.unpack(f"<{n}f", ir_bytes[: n * 4])
+    f_lo_c = max(200.0, float(f_lo))
+    f_hi_c = min(0.48 * SR, max(f_lo_c + 100.0, float(f_hi)))
+    steps = 25
+    mags = []
+    for k in range(steps):
+        f = f_lo_c + (f_hi_c - f_lo_c) * (k / max(1, steps - 1))
+        w = -2.0 * math.pi * f / float(SR)
+        re = 0.0
+        im = 0.0
+        for idx, tap in enumerate(h):
+            ang = w * idx
+            re += tap * math.cos(ang)
+            im += tap * math.sin(ang)
+        mags.append(math.hypot(re, im))
+    mean_pa_per_v = sum(mags) / max(1, len(mags))
+    if mean_pa_per_v <= 1e-12 or gain_v <= 0.0:
+        return None
+    return 20.0 * math.log10((mean_pa_per_v * gain_v) / 20e-6)
+
+
+def _extract_lsid_vi_scales(eff_by_name):
+    """Extract (v_full_scale, i_full_scale) per speaker type from sibling `lsid` (`SysID`) preset."""
+    for eff in eff_by_name.values():
+        ap = eff.get("aupreset", {})
+        if ap.get("subtype") == 1819502948:  # 'lsid'
+            lpm = parse_aupreset_global_params(ap)
+            scales = {}
+            # spk_type 0 (woofer): pid 2049 (V), 2048 (I); spk_type 1 (tweeter): pid 9217 (V), 9216 (I)
+            for stype, (i_pid, v_pid) in ((0, (2048, 2049)), (1, (9216, 9217))):
+                v_fs = lpm.get(v_pid)
+                i_fs = lpm.get(i_pid)
+                if v_fs is not None and i_fs is not None and v_fs > 0.0 and i_fs > 0.0:
+                    scales[stype] = (float(v_fs), float(i_fs))
+            return scales
+    return {}
+
+
 def _build_safety_config(aid, plan, eff_by_name):
     n_out = plan["num_out"]
     prot_steps = [s for s in plan["steps"] if s.get("au_sub") in ("lsm2", "spp3", "atsp")]
@@ -930,6 +1005,20 @@ def _build_safety_config(aid, plan, eff_by_name):
         link_slow = bool(int(round(pm.get(1048586, 1))))
         enable_cl = bool(int(round(pm.get(1, 0))))
 
+        lsid_scales = _extract_lsid_vi_scales(eff_by_name)
+
+        # Optional prop 6632 (`*-aufx-flow-appl.plist`) provides tweeter/woofer acoustic sensitivity
+        # used by LSM2's psychoacoustic rub-and-buzz masking curve.
+        flow_ch_data = []
+        for pr in ps.get("props", []):
+            if pr.get("Number") == 6632 and "Path" in pr:
+                resolved = _resolve_prop_plist(plan["aid_dir"], pr["Path"])
+                if resolved is not None:
+                    with open(resolved, "rb") as f:
+                        flow_pl = plistlib.load(f)
+                    flow_ch_data = flow_pl.get("ChannelData", [])
+                    break
+
         power_rail = None
         if ctrl_pwr:
             pb = 1025 << 10
@@ -938,7 +1027,19 @@ def _build_safety_config(aid, plan, eff_by_name):
                 "time_scales_s": [float(pm.get(pb + 13 + k, v)) for k, v in enumerate((0.001, 0.1, 1.0, 60.0))],
                 "hard_limits_w": [float(pm.get(pb + 17 + k, v)) for k, v in enumerate((100.0, 10.0, 2.8154, 2.5))],
                 "max_attenuation_db": float(pm.get(pb + 25, 3.0)),
+                "low_rail_power_ratio": float(pm.get(pb + 2, 1.0)),
+                "low_rail_idle_power_w": float(max(0.0, pm.get(pb + 1, 0.0))),
             }
+
+        # Map SystemNumber -> tweeter channel index (for cross-channel tweeter->woofer masking)
+        sys_tweeter = {}
+        for c in range(n_out):
+            cb_c = (1034 + c) << 10
+            bw_c = int(round(pm.get(cb_c + 29, 0)))
+            st_c = int(round(pm.get(21504 + c, 0)))
+            sn_c = int(round(pm.get(cb_c + 30, 0)))
+            if (bw_c == 2) or (st_c == 1):
+                sys_tweeter[sn_c] = c
 
         drivers = []
         default_names_4 = ["lw", "rw", "lt", "rt"]
@@ -955,11 +1056,17 @@ def _build_safety_config(aid, plan, eff_by_name):
             xmax_m = float(max(1e-4, pm.get(cb + 2, 0.0004)))
             thard = float(pm.get(cb + 3, 135.0))
             tsoft = float(pm.get(cb + 4, 120.0))
-            vlim0 = float(pm.get(cb + 9, 0.05))
+            mask_f_lo = float(pm.get(cb + 5, 8000.0))
+            mask_f_hi = float(pm.get(cb + 6, 12000.0))
+            mask_atk = float(max(1e-3, pm.get(cb + 7, 0.01)))
+            mask_rel = float(max(1e-3, pm.get(cb + 8, 0.1)))
+            vlims = [float(pm.get(cb + 9 + k, 0.05)) for k in range(3)]
+            mask_e = [float(pm.get(cb + 12 + k, v)) for k, v in enumerate((20.0, 30.0, 40.0, 60.0))]
+            vlim0 = vlims[0]
             bands = [float(pm.get(cb + 17 + k, v)) for k, v in enumerate((160.0, 400.0, 600.0, 900.0, 2000.0))]
             max_vel_att = float(pm.get(cb + 22, 12.0))
-            ign_lo = int(round(pm.get(cb + 23, 1)))
-            ign_hi = int(round(pm.get(cb + 24, 1)))
+            ign_lo = bool(int(round(pm.get(cb + 23, 1))))
+            ign_hi = bool(int(round(pm.get(cb + 24, 1))))
             headroom = float(pm.get(cb + 26, 5.0))
             bw_enum = int(round(pm.get(cb + 29, 0)))
             sys_num = int(round(pm.get(cb + 30, 0)))
@@ -980,11 +1087,54 @@ def _build_safety_config(aid, plan, eff_by_name):
 
             vel_lo = 0.5 * (bands[0] + bands[1]) if ign_lo else max(40.0, bands[0])
             vel_hi = 0.5 * (bands[3] + bands[4]) if ign_hi else bands[4]
-            disp_hz = max(140.0, 0.5 * (bands[0] + bands[1]) if ctrl_dsp else 220.0)
+            # Cover Bands 0..2 when displacement control is active (e.g. Neo peaks at 250-522 Hz).
+            disp_hz = max(140.0, 0.5 * (bands[2] + bands[3]) if ctrl_dsp else 220.0)
+
+            vel_masking = None
+            if ctrl_vel and (not is_tw) and vlims[0] > 0.0 and vlims[2] >= vlims[0]:
+                src_ch = sys_tweeter.get(sys_num, c)
+                spl_off = None
+                if c < len(flow_ch_data):
+                    fcd = flow_ch_data[c]
+                    if src_ch != c and "TweeterResponse" in fcd:
+                        spl_off = _compute_band_spl_offset_db(
+                            fcd["TweeterResponse"],
+                            float(fcd.get("TweeterGain", vfs)),
+                            mask_f_lo,
+                            mask_f_hi,
+                        )
+                    elif "PressureResponse" in fcd:
+                        spl_off = _compute_band_spl_offset_db(
+                            fcd["PressureResponse"],
+                            float(fcd.get("AnalogGain", vfs)),
+                            mask_f_lo,
+                            mask_f_hi,
+                        )
+                if spl_off is None:
+                    # Fallback nominal 85 dB SPL @ 0 dBFS for full-range drivers without prop 6632.
+                    spl_off = 85.0
+                vel_masking = {
+                    "velocity_limits_m_s": [round(v, 6) for v in vlims],
+                    "mask_energy_db": [round(e, 4) for e in mask_e],
+                    "mask_band_hz": [round(mask_f_lo, 2), round(mask_f_hi, 2)],
+                    "mask_attack_s": round(mask_atk, 5),
+                    "mask_release_s": round(mask_rel, 5),
+                    "source_channel": int(src_ch),
+                    "spl_offset_db": round(float(spl_off), 3),
+                }
 
             dname = default_names_4[c] if n_out == 4 else (default_names_2[c] if n_out == 2 else f"ch{c}")
             spts_key = f"spA{c}" if enable_cl else None
             sense_mode = "closed_loop" if enable_cl else "open_loop"
+
+            amp_cfg = {
+                "volts_full_scale": vfs,
+                "sense_mode": sense_mode,
+                "r_min_ohms": round(rdc, 4),
+            }
+            if enable_cl and spk_type in lsid_scales:
+                amp_cfg["vi_v_full_scale"] = lsid_scales[spk_type][0]
+                amp_cfg["vi_i_full_scale"] = lsid_scales[spk_type][1]
 
             drivers.append({
                 "name": dname,
@@ -1012,29 +1162,28 @@ def _build_safety_config(aid, plan, eff_by_name):
                     "rms_kg_per_s": rms,
                     "kms_n_per_m": kms,
                     "x_max_m": xmax_m,
-                    "amplitude_limit": 1.0,
+                    "amplitude_limit": float(pm.get(cb + 16, 1.0)),
                     "control_displacement": ctrl_dsp and (not is_tw),
                     "control_velocity": ctrl_vel and (not is_tw),
                     "control_sample_peak": ctrl_pk,
                     "velocity_limit_m_s": vlim0 if (ctrl_vel and not is_tw) else 0.0,
                     "max_velocity_attenuation_db": max_vel_att,
                     "velocity_band_hz": [float(vel_lo), float(vel_hi)],
+                    "velocity_ignore_low_band": ign_lo,
+                    "velocity_ignore_high_band": ign_hi,
+                    "velocity_masking": vel_masking,
                     "displacement_band_hz": float(disp_hz),
                     "pilot_headroom": 0.015848932,
                 },
-                "amp": {
-                    "volts_full_scale": vfs,
-                    "sense_mode": sense_mode,
-                    "r_min_ohms": round(rdc * (0.72 if is_tw else 0.90), 4),
-                },
+                "amp": amp_cfg,
                 "calibration_bounds": {
-                    "r_min_ohms": 2.5 if enable_cl else round(rdc * 0.6, 3),
-                    "r_max_ohms": 6.0 if enable_cl else round(rdc * 1.6, 3),
-                    "t_min_c": 10.0,
-                    "t_max_c": 70.0,
+                    "r_min_ohms": float(pm.get(thb + 12, 2.5 if enable_cl else round(rdc * 0.6, 3))),
+                    "r_max_ohms": float(pm.get(thb + 13, 6.0 if enable_cl else round(rdc * 1.6, 3))),
+                    "t_min_c": float(pm.get(thb + 10, 10.0)),
+                    "t_max_c": float(pm.get(thb + 11, 70.0)),
                     "default_t_ref_c": 25.0,
                     "default_r_ref_ohms": rdc,
-                    "uncalibrated_margin_c": 25.0 if enable_cl else 0.0,
+                    "uncalibrated_margin_c": 0.0,
                 },
             })
         return sub, {
@@ -1059,10 +1208,7 @@ def _build_safety_config(aid, plan, eff_by_name):
             raise FileNotFoundError(f"{aid}: missing prop 64003 plist in {plan['aid_dir']}")
 
         tamb = float(p64.get("Thermal_AmbientTemp", 50.0))
-        safe_tlim = float(p64.get("Thermal_SafeTlim", 100.0))
-        safe_off = float(p64.get("Thermal_SafeTlimOffset", -15.0))
         slow_rel_s = float(p64.get("Thermal_GainReleaseTime_s", 20.0))
-        la_samp = max(1, int(round(float(p64.get("Thermal_LookaheadDelay_ms", 2.0)) * SR / 1000.0)))
         ctrl_dsp = bool(p64.get("EnableDisplacementControl", False))
         csp = p64.get("ChannelSpecificParams", {})
 
@@ -1074,13 +1220,11 @@ def _build_safety_config(aid, plan, eff_by_name):
             cl = cd.get("CL", {})
             sname = str(cd.get("SpeakerName", f"ch{c}"))
             sgrp = int(cd.get("SpeakerGroup", 0))
-            is_tw = sname.startswith("T_") or sname in ("LT", "RT")
 
             rdc = float(th.get("Reb_ref", 3.5))
             t_lim = float(th.get("TemperatureLimit", 140.0))
-            hard_c = min(t_lim, 140.0)
-            soft_c = min(hard_c + min(safe_off, -10.0), hard_c - 10.0)
-            uncal_margin = max(0.0, hard_c - safe_tlim)
+            hard_c = min(t_lim, 145.0)
+            soft_c = min(t_lim, 140.0) - 5.0
 
             rmin = float(cl.get("RebRangeMin", rdc * 0.75))
             rmax = float(cl.get("RebRangeMax", rdc * 1.8))
@@ -1102,9 +1246,9 @@ def _build_safety_config(aid, plan, eff_by_name):
                     "hard_limit_c": hard_c,
                     "alpha_20c": float(cl.get("a_t_20C", 0.00375)),
                     "parasitic_r_ohms": float(th.get("Rshunt", 0.0)),
-                    "headroom_c": 5.0,
+                    "headroom_c": float(th.get("HardTempLimitHeadroom", 10.0)),
                     "slow_release_s": slow_rel_s,
-                    "use_back_emf_power": (not is_tw),
+                    "use_back_emf_power": False,
                 },
                 "mechanical": {
                     "rdc_ohms": rdc,
@@ -1126,7 +1270,9 @@ def _build_safety_config(aid, plan, eff_by_name):
                 "amp": {
                     "volts_full_scale": float(dp.get("ag", 11.89)),
                     "sense_mode": "closed_loop",
-                    "r_min_ohms": rmin,
+                    "r_min_ohms": round(rdc, 4),
+                    "vi_v_full_scale": float(cl.get("VMONScale", 14.0)),
+                    "vi_i_full_scale": float(cl.get("IMONScale", 3.75)),
                 },
                 "calibration_bounds": {
                     "r_min_ohms": rmin,
@@ -1135,11 +1281,11 @@ def _build_safety_config(aid, plan, eff_by_name):
                     "t_max_c": tmax,
                     "default_t_ref_c": 25.0,
                     "default_r_ref_ohms": rdc,
-                    "uncalibrated_margin_c": uncal_margin,
+                    "uncalibrated_margin_c": 0.0,
                 },
             })
         return sub, {
-            "lookahead_samples": la_samp,
+            "lookahead_samples": 16,
             "fast_attack_ms": 0.5,
             "fast_release_ms": 100.0,
             "thermal_release_ms": 500.0,
@@ -1180,8 +1326,8 @@ def _build_safety_config(aid, plan, eff_by_name):
         hr = float(pm.get(b + 10, 10.0))
         grp_link = int(round(pm.get(b + 11, 0)))
 
-        soft_c = min(tlim, 135.0)
-        hard_c = soft_c + min(max(hr, 5.0), 10.0)
+        soft_c = min(tlim, 150.0)
+        hard_c = min(soft_c + max(hr, 5.0), 180.0)
         th_link = 0 if glink_all else (g if grp_link else None)
 
         dname = f"g{g}_ch{c}" if n_out > 1 else "mono"
@@ -1200,7 +1346,7 @@ def _build_safety_config(aid, plan, eff_by_name):
                 "hard_limit_c": hard_c,
                 "alpha_20c": 0.00393,
                 "parasitic_r_ohms": 0.0,
-                "headroom_c": 5.0,
+                "headroom_c": max(5.0, min(hr, 15.0)),
                 "slow_release_s": rel_s,
                 "use_back_emf_power": False,
             },
@@ -1224,7 +1370,7 @@ def _build_safety_config(aid, plan, eff_by_name):
             "amp": {
                 "volts_full_scale": vfs,
                 "sense_mode": "open_loop",
-                "r_min_ohms": round(rdc * 0.85, 4),
+                "r_min_ohms": round(rdc, 4),
             },
             "calibration_bounds": {
                 "r_min_ohms": round(rdc * 0.6, 3),
@@ -1237,7 +1383,7 @@ def _build_safety_config(aid, plan, eff_by_name):
             },
         })
     return sub, {
-        "lookahead_samples": 64,
+        "lookahead_samples": 16,
         "fast_attack_ms": 0.5,
         "fast_release_ms": 100.0,
         "thermal_release_ms": 500.0,
