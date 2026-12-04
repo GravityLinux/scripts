@@ -35,6 +35,25 @@ class GravityIdentityTests(unittest.TestCase):
         self.assertEqual(0, result.returncode)
         self.assertEqual("gravity-uuid", result.stdout)
 
+    def test_info_returns_zero_when_quiet_under_set_e(self):
+        dracut_lib = Path(self.tmp.name) / "dracut-lib.sh"
+        cmdline = Path(self.tmp.name) / "cmdline"
+        dracut_lib.write_text("")
+        cmdline.write_text("rhgb quiet root=UUID=test\n")
+        script = (
+            (ROOT / "functions.sh")
+            .read_text()
+            .replace("/lib/dracut-lib.sh", str(dracut_lib))
+            .replace("/proc/cmdline", str(cmdline))
+        )
+        result = subprocess.run(
+            ["sh", "-c", script + "\nset -e\ninfo 'Mounted System ESP'\n"],
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(0, result.returncode)
+        self.assertEqual("", result.stderr)
+
     def test_dracut_hostonly_selection(self):
         for module in ("99gravity-firmware", "99gravity-dev-modules"):
             relative = f"dracut/modules.d/{module}/module-setup.sh"

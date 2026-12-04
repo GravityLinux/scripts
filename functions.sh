@@ -49,7 +49,9 @@ info() {
         fi
     fi
 
-    [ "$quiet" -eq 0 ] && echo "$@" 1>&2
+    if [ "$quiet" -eq 0 ]; then
+        echo "$@" 1>&2
+    fi
 }
 
 warn() {
