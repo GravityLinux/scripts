@@ -130,3 +130,172 @@ class ISPFWCollection(object):
 
     def files(self):
         return self.fwfiles
+
+
+# ---------------------------------------------------------------------------
+# H16 (M4 / A18 / Neo) ISP setfile validation & 3-tier extraction fallback
+# ---------------------------------------------------------------------------
+
+H16_CAMERA_DAEMON_PATHS = (
+    "usr/libexec/appleh16camerad",
+    "usr/sbin/appleh16camerad",
+)
+
+
+def validate_h16_setfile_structure(data, setfile):
+    """Validate structural header and section directory of an H16 ISP setfile."""
+    size = setfile["size"]
+    magic = setfile["magic"]
+    sections = setfile.get("sections")
+    if size < 20 or size > 1_048_576:
+        raise ValueError("Invalid ISP setfile specification")
+    if len(data) != size or struct.unpack_from(">I", data, 0)[0] != magic:
+        raise ValueError(f"Invalid ISP setfile {setfile['name']} size or magic")
+    if sections is not None:
+        if sections <= 0 or sections > 1024:
+            raise ValueError("Invalid ISP setfile specification")
+        if struct.unpack_from("<Q", data, 8)[0] != 0 or struct.unpack_from("<I", data, 16)[0] != sections:
+            raise ValueError(f"Invalid ISP setfile {setfile['name']} directory")
+        pos = 20
+        for _ in range(sections):
+            if pos + 4 > len(data):
+                raise ValueError(f"Truncated ISP setfile {setfile['name']} section")
+            length = struct.unpack_from("<I", data, pos)[0]
+            if length < 6 or length > len(data) - pos - 4:
+                raise ValueError(f"Truncated ISP setfile {setfile['name']} section")
+            pos += 4 + length
+        if pos != len(data):
+            raise ValueError(f"Unexpected bytes after ISP setfile {setfile['name']} sections")
+
+
+def extract_h16_setfile_from_daemon(daemon_bytes, setfile):
+    """Extract and SHA-256-verify an H16 ISP setfile from appleh16camerad bytes."""
+    import hashlib
+
+    size = setfile["size"]
+    magic = setfile["magic"]
+    marker = struct.pack(">I", magic)
+    matches = []
+    start = 0
+    total = len(daemon_bytes)
+    while start < total:
+        offset = daemon_bytes.find(marker, start)
+        if offset < 0:
+            break
+        start = offset + len(marker)
+        if offset + size > total:
+            continue
+        candidate = daemon_bytes[offset:offset + size]
+        try:
+            validate_h16_setfile_structure(candidate, setfile)
+            matches.append(candidate)
+        except ValueError:
+            continue
+    if not matches:
+        raise ValueError(f"ISP setfile {setfile['name']} not found in camera daemon")
+    first = matches[0]
+    if not all(m == first for m in matches):
+        raise ValueError(f"Conflicting copies of ISP setfile {setfile['name']}")
+    digest = hashlib.sha256(first).hexdigest()
+    if digest != setfile["sha256"]:
+        raise ValueError(f"Unqualified ISP setfile {setfile['name']} contents")
+    return first
+
+
+def find_h16_daemon_in_macos(macos_root):
+    """Locate usr/{libexec,sbin}/appleh16camerad under a local macOS root."""
+    import pathlib
+
+    if macos_root is None:
+        return None
+    root = pathlib.Path(macos_root)
+    for rel in H16_CAMERA_DAEMON_PATHS:
+        candidate = root / rel
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def fetch_h16_daemon_from_apple_ota(ota_url=None, timeout=60):
+    """Fetch usr/{libexec,sbin}/appleh16camerad via HTTP Range from Apple OTA."""
+    from . import beatdrop
+
+    url = ota_url or beatdrop.query_apple_ota_url(timeout=timeout)
+    log.info("Fetching appleh16camerad via HTTP Range from Apple OTA")
+    targets = (
+        ("usr/libexec/", ("appleh16camerad",)),
+        ("usr/sbin/", ("appleh16camerad",)),
+    )
+    with beatdrop._RangeClient(url, timeout=timeout) as client:
+        payloads, links_entry = beatdrop._list_ota_entries(client)
+        if not payloads:
+            raise RuntimeError("No payloadv2 entries found in Apple OTA archive")
+
+        # appleh16camerad is ~14 MB and resides in one of the payloadv2 buckets.
+        for idx, comp, lhoff in reversed(payloads):
+            chunks = beatdrop._pbzx_chunks_for_payload(client, lhoff, comp)
+            if not chunks:
+                continue
+            for prefix, wanted in targets:
+                target_path = prefix + wanted[0]
+                lo, hi = 0, len(chunks) - 1
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    fp = beatdrop._probe_pbzx_chunk_first_path(client, chunks[mid][0], chunks[mid][2])
+                    if fp and fp <= target_path:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                fp_lo = beatdrop._probe_pbzx_chunk_first_path(client, chunks[lo][0], chunks[lo][2])
+                if fp_lo and fp_lo > target_path:
+                    continue
+                stream = bytearray()
+                # A ~14 MB binary can span up to 2 consecutive 16 MB pbzx chunks.
+                for cidx in range(lo, min(len(chunks), lo + 3)):
+                    if cidx > lo:
+                        nfp = beatdrop._probe_pbzx_chunk_first_path(client, chunks[cidx][0], chunks[cidx][2])
+                        if nfp and nfp > target_path + "\xff":
+                            break
+                    c_off, _, c_len = chunks[cidx]
+                    raw_chunk = client.get(c_off, c_off + c_len - 1)
+                    dec = beatdrop._decompress_pbzx_chunk(raw_chunk)
+                    stream.extend(dec)
+                    if cidx == lo and b"appleh16camerad" not in dec:
+                        if cidx + 1 < len(chunks):
+                            nfp = beatdrop._probe_pbzx_chunk_first_path(client, chunks[cidx + 1][0], chunks[cidx + 1][2])
+                            if nfp and nfp > target_path + "\xff":
+                                break
+                found = beatdrop._extract_yaa_files(bytes(stream), prefix, wanted)
+                if found:
+                    data = next(iter(found.values()))
+                    if data:
+                        log.info("Extracted %s (%d bytes) from payload.%03d chunk %d",
+                                 target_path, len(data), idx, lo)
+                        return data
+    raise FileNotFoundError("Could not extract appleh16camerad from Apple OTA")
+
+
+def extract_h16_isp_from_fallback(board, setfile, *, macos_root=None,
+                                  fetch_apple=False, apple_ota_url=None):
+    """Tier 2 (local macOS) -> Tier 3 (Apple OTA) fallback for H16 ISP setfiles."""
+    import pathlib
+
+    candidates = [macos_root] if macos_root is not None else [
+        pathlib.Path("/mnt/macos"),
+    ]
+    for root in candidates:
+        daemon_path = find_h16_daemon_in_macos(root)
+        if daemon_path is not None:
+            data = extract_h16_setfile_from_daemon(daemon_path.read_bytes(), setfile)
+            log.info("Extracted %s for %s from local macOS volume (%s)",
+                     setfile["firmware_name"], board, daemon_path)
+            return [(setfile["firmware_name"], FWFile(setfile["firmware_name"], data))]
+
+    if fetch_apple:
+        daemon_bytes = fetch_h16_daemon_from_apple_ota(ota_url=apple_ota_url)
+        data = extract_h16_setfile_from_daemon(daemon_bytes, setfile)
+        log.info("Extracted %s for %s from Apple macOS OTA CDN",
+                 setfile["firmware_name"], board)
+        return [(setfile["firmware_name"], FWFile(setfile["firmware_name"], data))]
+
+    return None

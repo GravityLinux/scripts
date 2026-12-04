@@ -19,7 +19,21 @@ MACHINE_ALIASES = {
             "C-4388__s-C2/sakhalin-X0.txcb",
         "brcm/brcmfmac4388c0-pcie.sig":
             "C-4388__s-C2/sakhalin.sig",
+        "brcm/brcmfmac4388c2-pcie.bin":
+            "C-4388__s-C2/sakhalin.trx",
+        "brcm/brcmfmac4388c2-pcie.txt":
+            "C-4388__s-C2/P-sakhalin-X0_M-WLMT_V-u__m-4.9.txt",
+        "brcm/brcmfmac4388c2-pcie.clm_blob":
+            "C-4388__s-C2/sakhalin-X0.clmb",
+        "brcm/brcmfmac4388c2-pcie.txcap_blob":
+            "C-4388__s-C2/sakhalin-X0.txcb",
+        "brcm/brcmfmac4388c2-pcie.sig":
+            "C-4388__s-C2/sakhalin.sig",
     },
+}
+
+MACHINE_OPTIONAL_MODULES = {
+    "j773g": "sakhalin",
 }
 
 class FWNode(object):
@@ -138,7 +152,14 @@ class WiFiFWCollection(object):
 
     def files(self):
         if self.machine is not None:
-            for name, source in MACHINE_ALIASES[self.machine].items():
+            aliases = dict(MACHINE_ALIASES[self.machine])
+            opt_module = MACHINE_OPTIONAL_MODULES.get(self.machine)
+            if opt_module is not None:
+                from .profiles.m4 import _wifi_aliases
+                for name, source in _wifi_aliases(opt_module, include_fallbacks=True).items():
+                    if os.path.isfile(os.path.join(self.source_path, source)):
+                        aliases[name] = source
+            for name, source in sorted(aliases.items()):
                 path = os.path.join(self.source_path, source)
                 try:
                     with open(path, "rb") as fd:

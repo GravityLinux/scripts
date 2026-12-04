@@ -7,13 +7,17 @@ in `GravityLinux/installer-next`. Individual board files under
 """
 import hashlib
 import json
+import logging
 import pathlib
 import struct
 
 from ..core import FWFile
+from ..isp import extract_h16_isp_from_fallback
 from ..kernel import KernelFWCollection
 from ..multitouch import MultitouchFWCollection
 from ..radio_calibration import BluetoothCalibration, WiFiCalibration
+
+log = logging.getLogger("gravity_firmware.profiles.m4")
 
 CAMERA_DAEMON_PATHS = (
     "usr/libexec/appleh16camerad",
@@ -26,6 +30,7 @@ J616C_ISP_SETFILE = {
     "firmware_name": "apple/isp_2224_01XX.dat",
     "magic": 0x22240106,
     "size": 0x6FF4,
+    "sections": 32,
     "sha256": "1e25d89b7acc3b62fcb64c5102503ba289c3cb000ca6abe812c3249ac6349f77",
     "requires_module_calibration": True,
 }
@@ -41,26 +46,28 @@ def _sha256(data):
 
 
 def _wifi_aliases(module, include_fallbacks=True):
-    output = f"brcm/brcmfmac4388c0-pcie.apple,{module}"
     prefix = "C-4388__s-C2/"
-    aliases = {
-        f"{output}.bin": f"{prefix}{module}.trx",
-        f"{output}.sig": f"{prefix}{module}.sig",
-    }
-    for sku in ("ID", "X0", "X2", "X3"):
-        for ext, src_ext in (("bin", "trx"), ("clm_blob", "clmb"), ("txcap_blob", "txcb")):
-            aliases[f"{output}-{sku}.{ext}"] = f"{prefix}{module}-{sku}.{src_ext}"
-        for vendor in ("a", "u"):
-            aliases[f"{output}-WLMT-{vendor}-4.9-{sku}.txt"] = (
-                f"{prefix}P-{module}-{sku}_M-WLMT_V-{vendor}__m-4.9.txt"
-            )
-    if include_fallbacks:
-        for ext, src_ext in (("clm_blob", "clmb"), ("txcap_blob", "txcb")):
-            aliases[f"{output}.{ext}"] = f"{prefix}{module}.{src_ext}"
-        for vendor in ("a", "u"):
-            aliases[f"{output}-WLMT-{vendor}-4.9.txt"] = (
-                f"{prefix}P-{module}_M-WLMT_V-{vendor}__m-4.9.txt"
-            )
+    aliases = {}
+    # Emit both 4388c2 (Linux >= 7.3 bits/080-wifi rev 6) and 4388c0
+    # (legacy compatibility). FWPackage deduplicates identical payloads via hardlinks.
+    for stepping in ("4388c0", "4388c2"):
+        output = f"brcm/brcmfmac{stepping}-pcie.apple,{module}"
+        aliases[f"{output}.bin"] = f"{prefix}{module}.trx"
+        aliases[f"{output}.sig"] = f"{prefix}{module}.sig"
+        for sku in ("ID", "X0", "X2", "X3"):
+            for ext, src_ext in (("bin", "trx"), ("clm_blob", "clmb"), ("txcap_blob", "txcb")):
+                aliases[f"{output}-{sku}.{ext}"] = f"{prefix}{module}-{sku}.{src_ext}"
+            for vendor in ("a", "u"):
+                aliases[f"{output}-WLMT-{vendor}-4.9-{sku}.txt"] = (
+                    f"{prefix}P-{module}-{sku}_M-WLMT_V-{vendor}__m-4.9.txt"
+                )
+        if include_fallbacks:
+            for ext, src_ext in (("clm_blob", "clmb"), ("txcap_blob", "txcb")):
+                aliases[f"{output}.{ext}"] = f"{prefix}{module}.{src_ext}"
+            for vendor in ("a", "u"):
+                aliases[f"{output}-WLMT-{vendor}-4.9.txt"] = (
+                    f"{prefix}P-{module}_M-WLMT_V-{vendor}__m-4.9.txt"
+                )
     return aliases
 
 
@@ -133,9 +140,31 @@ def collect_broadcom_bluetooth(bt_root, module):
     return [(name, FWFile(name, result[name])) for name in expected]
 
 
-def collect_saved_isp(raw, board, setfile):
+def collect_saved_isp(raw, board, setfile, *, macos_root=None, fetch_apple=False, apple_ota_url=None):
     saved = pathlib.Path(raw) / "isp" / board
     fw_name = setfile["firmware_name"]
+    if not saved.exists():
+        # Legacy all_firmware.tar.gz predating ISP archival for this board:
+        # try Tier 2 (local macOS volume) -> Tier 3 (Apple OTA CDN).
+        try:
+            fallback = extract_h16_isp_from_fallback(
+                board,
+                setfile,
+                macos_root=macos_root,
+                fetch_apple=fetch_apple,
+                apple_ota_url=apple_ota_url,
+            )
+            if fallback is not None:
+                return fallback
+        except Exception as exc:
+            log.warning("Fallback ISP extraction failed for %s: %s", board, exc)
+        log.warning(
+            "Saved ISP setfile %s absent for %s (legacy archive); "
+            "re-run gravity-fwupdate with network access or --macos-root to fetch it",
+            fw_name,
+            board,
+        )
+        return []
     data = (saved / fw_name).read_bytes()
     _require(len(data) == setfile["size"] and struct.unpack_from(">I", data)[0] == setfile["magic"],
              f"Invalid saved {board} ISP setfile")
@@ -172,6 +201,9 @@ def collect_m4(
     include_fallbacks=True,
     camera=None,
     collect_factory_calibration=False,
+    macos_root=None,
+    fetch_apple=False,
+    apple_ota_url=None,
 ):
     del open_firmware
     raw = pathlib.Path(raw)
@@ -196,7 +228,14 @@ def collect_m4(
     package.add_files(multitouch)
 
     if camera is not None:
-        package.add_files(collect_saved_isp(raw, board, camera))
+        package.add_files(collect_saved_isp(
+            raw,
+            board,
+            camera,
+            macos_root=macos_root,
+            fetch_apple=fetch_apple,
+            apple_ota_url=apple_ota_url,
+        ))
 
     kernels = [p for p in source.iterdir() if p.name.startswith("kernelcache")]
     _require(len(kernels) == 1, f"Missing or ambiguous saved kernel cache for {board}")

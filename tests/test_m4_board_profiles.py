@@ -32,13 +32,13 @@ ALL_EXPECTED_PROFILES = (
 
 M4_BOARD_SPECS = [
     ("j575c", "aruba", False, True, False, False),
-    ("j604", "guam", True, True, False, False),
+    ("j604", "guam", True, True, True, False),
     ("j614c", "mriya", True, True, True, False),
     ("j614s", "mriya", True, True, True, False),
     ("j616c", "hostomel", True, True, True, False),
     ("j616s", "hostomel", True, True, True, False),
-    ("j713", "garden", True, False, False, False),
-    ("j715", "kos", True, True, False, False),
+    ("j713", "garden", True, False, True, False),
+    ("j715", "kos", True, True, True, False),
     ("j773s", "sakhalin", False, True, False, True),
 ]
 
@@ -172,13 +172,16 @@ class M4BoardProfileTests(unittest.TestCase):
                 with tarfile.open(dest / "firmware.tar") as tf:
                     names = set(tf.getnames())
                 self.assertIn(f"brcm/brcmfmac4388c0-pcie.apple,{module}.bin", names)
+                self.assertIn(f"brcm/brcmfmac4388c2-pcie.apple,{module}.bin", names)
                 self.assertIn(f"brcm/brcmbt4388c2-apple,{module}-a.bin", names)
                 self.assertIn(f"brcm/brcmbt4388c2-apple,{module}-u.ptb", names)
                 self.assertIn("asmedia/asm2214a-apple.bin", names)
                 if include_fallbacks:
                     self.assertIn(f"brcm/brcmfmac4388c0-pcie.apple,{module}.clm_blob", names)
+                    self.assertIn(f"brcm/brcmfmac4388c2-pcie.apple,{module}.clm_blob", names)
                 else:
                     self.assertNotIn(f"brcm/brcmfmac4388c0-pcie.apple,{module}.clm_blob", names)
+                    self.assertNotIn(f"brcm/brcmfmac4388c2-pcie.apple,{module}.clm_blob", names)
                 if trackpad:
                     self.assertIn(f"apple/tpmtfw-{board}.bin", names)
                 if has_isp:
@@ -204,6 +207,82 @@ class M4BoardProfileTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "Unqualified saved j616c ISP setfile"):
                 update_firmware(source, root / "dest", machine="j616c")
+
+    def test_legacy_archive_recovers_isp_from_macos_root_and_ota_fallback(self):
+        # Build a structurally valid 32-section synthetic H16 setfile.
+        sections = m4.J616C_ISP_SETFILE["sections"]
+        size = m4.J616C_ISP_SETFILE["size"]
+        table = bytearray(struct.pack(">I", m4.J616C_ISP_SETFILE["magic"]))
+        table += struct.pack("<IQI", 1, 0, sections)
+        for idx in range(sections):
+            length = (size - len(table) - 4) if idx == sections - 1 else 6
+            table += struct.pack("<I", length) + (b"\x5a" * length)
+        table = bytes(table)
+        self.assertEqual(len(table), size)
+        table_sha = hashlib.sha256(table).hexdigest()
+        daemon_bytes = b"\xa5" * 13 + table + b"\x33" * 29 + table
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Legacy j713 archive without isp/j713/
+            source, _ = _populate_m4_archive(
+                root, "j713", "garden", trackpad=True, include_fallbacks=False, has_isp=False, has_cal=False
+            )
+            macos_root = root / "macos"
+            _write(macos_root, "usr/libexec/appleh16camerad", daemon_bytes)
+            dest = root / "dest_t2"
+            patched = dict(m4.J616C_ISP_SETFILE, sha256=table_sha)
+            with patch.dict(m4.J616C_ISP_SETFILE, patched):
+                update_firmware(source, dest, machine="j713", macos_root=macos_root)
+            with tarfile.open(dest / "firmware.tar") as tf:
+                self.assertEqual(tf.extractfile(m4.J616C_ISP_SETFILE["firmware_name"]).read(), table)
+
+            # Tier 3 OTA fallback mock
+            dest_ota = root / "dest_t3"
+            with patch.dict(m4.J616C_ISP_SETFILE, patched), \
+                 patch("gravity_firmware.isp.fetch_h16_daemon_from_apple_ota", return_value=daemon_bytes):
+                update_firmware(source, dest_ota, machine="j713", fetch_apple=True)
+            with tarfile.open(dest_ota / "firmware.tar") as tf:
+                self.assertEqual(tf.extractfile(m4.J616C_ISP_SETFILE["firmware_name"]).read(), table)
+
+    def test_saved_als_calibration_round_trip_and_tamper_rejection(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            source, isp_blob = _populate_m4_archive(
+                root, "j715", "kos", trackpad=True, include_fallbacks=True, has_isp=True, has_cal=False
+            )
+            als_data = b"ALS-CAL-SYNTHETIC-PAYLOAD-0123456789"
+            raw = root / "raw"
+            _write(raw, "als/apple/aop-als-cal.bin", als_data)
+            _write(
+                raw,
+                "als/aop-als-cal.json",
+                json.dumps({
+                    "version": 1,
+                    "name": "apple/aop-als-cal.bin",
+                    "bytes": len(als_data),
+                    "sha256": hashlib.sha256(als_data).hexdigest(),
+                }).encode(),
+            )
+            with tarfile.open(source / "all_firmware.tar.gz", "w:gz") as tf:
+                for path in sorted(raw.iterdir()):
+                    tf.add(path, arcname=path.name)
+
+            dest = root / "dest_als"
+            patched = dict(m4.J616C_ISP_SETFILE, sha256=hashlib.sha256(isp_blob).hexdigest())
+            with patch.dict(m4.J616C_ISP_SETFILE, patched):
+                update_firmware(source, dest, machine="j715")
+            with tarfile.open(dest / "firmware.tar") as tf:
+                self.assertEqual(tf.extractfile("apple/aop-als-cal.bin").read(), als_data)
+
+            # Tamper ALS payload -> fail closed
+            _write(raw, "als/apple/aop-als-cal.bin", als_data[:-1] + b"X")
+            with tarfile.open(source / "all_firmware.tar.gz", "w:gz") as tf:
+                for path in sorted(raw.iterdir()):
+                    tf.add(path, arcname=path.name)
+            with patch.dict(m4.J616C_ISP_SETFILE, patched):
+                with self.assertRaisesRegex(ValueError, "ALS calibration checksum mismatch"):
+                    update_firmware(source, root / "dest_bad_als", machine="j715")
 
 
 if __name__ == "__main__":

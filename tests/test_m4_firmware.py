@@ -26,6 +26,21 @@ M4_WIFI_OUTPUTS = {
     "brcm/brcmfmac4388c0-pcie.clm_blob",
     "brcm/brcmfmac4388c0-pcie.txcap_blob",
     "brcm/brcmfmac4388c0-pcie.sig",
+    "brcm/brcmfmac4388c2-pcie.bin",
+    "brcm/brcmfmac4388c2-pcie.txt",
+    "brcm/brcmfmac4388c2-pcie.clm_blob",
+    "brcm/brcmfmac4388c2-pcie.txcap_blob",
+    "brcm/brcmfmac4388c2-pcie.sig",
+    "brcm/brcmfmac4388c0-pcie.apple,sakhalin.bin",
+    "brcm/brcmfmac4388c0-pcie.apple,sakhalin.sig",
+    "brcm/brcmfmac4388c0-pcie.apple,sakhalin-X0.clm_blob",
+    "brcm/brcmfmac4388c0-pcie.apple,sakhalin-X0.txcap_blob",
+    "brcm/brcmfmac4388c0-pcie.apple,sakhalin-WLMT-u-4.9-X0.txt",
+    "brcm/brcmfmac4388c2-pcie.apple,sakhalin.bin",
+    "brcm/brcmfmac4388c2-pcie.apple,sakhalin.sig",
+    "brcm/brcmfmac4388c2-pcie.apple,sakhalin-X0.clm_blob",
+    "brcm/brcmfmac4388c2-pcie.apple,sakhalin-X0.txcap_blob",
+    "brcm/brcmfmac4388c2-pcie.apple,sakhalin-WLMT-u-4.9-X0.txt",
 }
 
 M4_BT_SOURCES = {
@@ -34,22 +49,26 @@ M4_BT_SOURCES = {
     "BCM4388C2_EVTv1_PCIE_macOS_Willamette_"
     "Sakhalin_CLPC_3ANT_OS_AMKOR_K_R_20240625.ptb": b"bluetooth-ptb",
     "BCM4388C2_23.5.224.1475_PCIE_macOS_Willamette_"
-    "Sakhalin_CLPC_3ANT_OS_USI_20251203.bin": b"wrong-bluetooth-vendor",
+    "Sakhalin_CLPC_3ANT_OS_USI_20251203.bin": b"usi-bluetooth-firmware",
     "BCM4388C2_EVTv1_PCIE_macOS_Willamette_"
-    "Sakhalin_CLPC_3ANT_OS_USI_K_R_20240625.ptb": b"wrong-bluetooth-ptb",
+    "Sakhalin_CLPC_3ANT_OS_USI_K_R_20240625.ptb": b"usi-bluetooth-ptb",
 }
 
 M4_BT_OUTPUTS = {
     "brcm/brcmbt4388c2-apple,sakhalin-a.bin",
     "brcm/brcmbt4388c2-apple,sakhalin-a.ptb",
+    "brcm/brcmbt4388c2-apple,sakhalin-u.bin",
+    "brcm/brcmbt4388c2-apple,sakhalin-u.ptb",
 }
 
 
 def read_newc(path):
-    """Return regular-file data from the small newc archives we generate."""
+    """Return regular-file data from the small newc archives we generate (resolving hardlinks)."""
     data = Path(path).read_bytes()
     offset = 0
     files = {}
+    inode_data = {}
+    inode_names = {}
 
     while True:
         offset = (offset + 3) & ~3
@@ -59,7 +78,7 @@ def read_newc(path):
             int(data[offset + 6 + i * 8:offset + 14 + i * 8], 16)
             for i in range(13)
         ]
-        mode, size, namesize = fields[1], fields[6], fields[11]
+        ino, mode, size, namesize = fields[0], fields[1], fields[6], fields[11]
         offset += 110
         name = data[offset:offset + namesize - 1].decode("ascii")
         offset += namesize
@@ -68,9 +87,15 @@ def read_newc(path):
         offset += size
 
         if name == "TRAILER!!!":
+            for ino_key, names in inode_names.items():
+                payload = inode_data.get(ino_key, b"")
+                for n in names:
+                    files[n] = payload
             return files
         if mode & 0o170000 == 0o100000:
-            files[name] = body
+            inode_names.setdefault(ino, []).append(name)
+            if size > 0 or ino not in inode_data:
+                inode_data[ino] = body
 
 
 class M4FirmwareTest(unittest.TestCase):
@@ -124,14 +149,19 @@ class M4FirmwareTest(unittest.TestCase):
         manifest = cpio_files["vendorfw/.vendorfw.manifest"].decode("ascii")
         for name, fwfile in selected.items():
             self.assertEqual(fwfile.data, cpio_files[f"vendorfw/{name}"])
-            self.assertIn(f"FILE {name} SHA256 {fwfile.sha}", manifest)
+            self.assertTrue(
+                f"FILE {name} SHA256 {fwfile.sha}" in manifest
+                or f"LINK {name} " in manifest,
+                f"Missing manifest entry for {name}",
+            )
 
         with tarfile.open(out / "firmware.tar") as archive:
             self.assertEqual(set(selected), set(archive.getnames()))
 
     def test_m4_wifi_profile_is_required_for_generic_aliases(self):
         files = dict(WiFiFWCollection(str(self.wifi)).files())
-        self.assertTrue(M4_WIFI_OUTPUTS.isdisjoint(files))
+        generic = {n for n in M4_WIFI_OUTPUTS if ".apple," not in n}
+        self.assertTrue(generic.isdisjoint(files))
 
     def test_m4_wifi_profile_fails_on_incomplete_input(self):
         (self.wifi / "C-4388__s-C2/sakhalin.sig").unlink()

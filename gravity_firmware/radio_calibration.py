@@ -148,10 +148,10 @@ class RadioCalibration:
         self.provenance = provenance
 
     @classmethod
-    def collect(cls, factory_dir=FACTORY_DIR, tree=None):
-        paths = sorted(pathlib.Path(factory_dir).glob("BWCl-sakhalin-4388-C2-*"))
+    def collect(cls, factory_dir=FACTORY_DIR, tree=None, module="sakhalin"):
+        paths = sorted(pathlib.Path(factory_dir).glob(f"BWCl-{module}-4388-C2-*"))
         if not paths:
-            log.warning("No J773g radio factory calibration found; radio calibration will be unavailable")
+            log.warning("No %s radio factory calibration found; radio calibration will be unavailable", module)
             return None
         if tree is None:
             registry = subprocess.run(["ioreg", "-p", "IODeviceTree", "-n", "chosen", "-r", "-a", "-l"],

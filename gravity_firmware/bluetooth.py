@@ -23,6 +23,13 @@ MACHINE_OUTPUTS = {
     ),
 }
 
+MACHINE_OPTIONAL_OUTPUTS = {
+    "j773g": (
+        "brcm/brcmbt4388c2-apple,sakhalin-u.bin",
+        "brcm/brcmbt4388c2-apple,sakhalin-u.ptb",
+    ),
+}
+
 class BluetoothFWCollection(object):
     VENDORMAP = {
         "AMKOR": "a",
@@ -150,6 +157,9 @@ class BluetoothFWCollection(object):
                 raise FileNotFoundError(
                     f"Missing Bluetooth firmware for {self.machine}: {name}"
                 ) from None
+        for name in MACHINE_OPTIONAL_OUTPUTS.get(self.machine, ()):
+            if name in files:
+                yield name, files[name]
 
 
 if __name__ == "__main__":

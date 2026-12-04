@@ -4,6 +4,7 @@ import pathlib
 import subprocess
 import tempfile
 
+from .als import collect_saved_als
 from .beatdrop import extract_beatdrop_configs
 from .core import FWPackage
 from .profiles import available_profiles, collect
@@ -35,7 +36,19 @@ def update_firmware(source, dest, machine=None, open_firmware=None,
             raise ValueError(f"Unknown firmware machine profile: {machine}")
         dest.mkdir(parents=True, exist_ok=True)
         with FWPackage(dest) as package:
-            collect(machine, raw, source, package, open_firmware)
+            collect(
+                machine,
+                raw,
+                source,
+                package,
+                open_firmware,
+                macos_root=macos_root,
+                fetch_apple=fetch_apple,
+                apple_ota_url=apple_ota_url,
+            )
+            als_files = collect_saved_als(raw)
+            if als_files:
+                package.add_files(als_files)
         if beatdrop_out is not None:
             extract_beatdrop_configs(
                 output_dir=beatdrop_out,
