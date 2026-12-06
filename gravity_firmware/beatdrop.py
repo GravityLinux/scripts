@@ -167,10 +167,8 @@ def _irfft(half_spec):
     return [v.real for v in td]
 
 
-def _roll_slice(arr, shift, count):
-    n = len(arr)
-    s = shift % n
-    return [arr[(i - s) % n] for i in range(count)]
+def _f32(val):
+    return struct.unpack("<f", struct.pack("<f", float(val)))[0]
 
 
 def _get_w_arr(val):
@@ -181,17 +179,24 @@ def _get_w_arr(val):
     return [float(v) for v in val]
 
 
-def _tukey_periodic(n_len, alpha):
-    m = n_len + 1
-    per = alpha * (m - 1) / 2.0
-    w = [1.0] * m
-    if per > 0.0:
-        for i in range(m):
-            if i < per:
-                w[i] = 0.5 * (1.0 + math.cos(math.pi * (i / per - 1.0)))
-            elif i > (m - 1) - per:
-                w[i] = 0.5 * (1.0 + math.cos(math.pi * ((i - (m - 1)) / per + 1.0)))
-    return w[1:]
+def _tukey_symmetric(n_len, alpha):
+    """Exact float32 symmetric Tukey window matching AU `axtc` (length `n_len`)."""
+    if alpha <= 0.0 or n_len <= 1:
+        return [1.0] * n_len
+    n1 = _f32(n_len - 1)
+    a = _f32(alpha)
+    half_a = _f32(a * 0.5)
+    c_tuk = _f32(2.0 * math.pi / float(a))
+    w = []
+    for n in range(n_len):
+        x = _f32(_f32(n) / n1)
+        if x < half_a:
+            w.append(_f32(0.5 * (1.0 + _f32(math.cos(_f32(c_tuk * _f32(x - half_a)))))))
+        elif x > _f32(1.0 - half_a):
+            w.append(_f32(0.5 * (1.0 + _f32(math.cos(_f32(c_tuk * _f32(_f32(x - 1.0) + half_a)))))))
+        else:
+            w.append(1.0)
+    return w
 
 
 # ---------------------------------------------------------------------------
@@ -564,29 +569,20 @@ def _extract_norm(pm):
 
 
 def _extract_virt_bass(pm, in_ch=2):
+    del in_ch
     fc = float(pm.get(2, 115.0))
     ord_v = float(pm.get(3, 4.0))
-    lo_ord = float(pm.get(6, 4.0))
-    if in_ch == 1 and abs(fc - 160.0) < 1.0:
-        dry_delay = 0
-    elif abs(ord_v - 6.877) < 0.05 or lo_ord > 10.0:
-        dry_delay = 2
-    else:
-        dry_delay = 1
     return {
         "type": "virt_bass",
         "crossover_hz": fc,
         "crossover_order": ord_v,
         "wet_high_hz": float(pm.get(4, 160.0)),
-        "wet_lo_order": int(round(lo_ord)),
-        "wet_hi_order": int(round(pm.get(5, 4.0))),
-        "wet_lo_order_f": lo_ord,
-        "wet_hi_order_f": float(pm.get(5, 4.0)),
+        "wet_lo_order": float(pm.get(6, 4.0)),
+        "wet_hi_order": float(pm.get(5, 4.0)),
         "harmonic_gain_db": float(pm.get(7, -15.0)),
         "low_end_blend_db": float(min(0.0, max(-100.0, pm.get(8, 0.0)))),
         "alc_enabled": bool(int(round(pm.get(0, 1)))),
         "nld_type": int(round(pm.get(9, 3))),
-        "dry_delay_samples": dry_delay,
         "input_gain_db": float(pm.get(13, 0.0)),
         "output_gain_db": float(pm.get(14, 0.0)),
     }
@@ -608,6 +604,7 @@ def _extract_tone_bank(pm, n_ch, morph_from_taper_db=False):
         17: "dynamic_low_shelf",
         18: "dynamic_high_shelf",
     }
+
     grp_bypass = int(round(pm.get(1, 0)))
     ch_mute = int(round(pm.get(11, 0)))
     all_mask = (1 << n_ch) - 1
@@ -657,17 +654,16 @@ def _extract_tone_bank(pm, n_ch, morph_from_taper_db=False):
                 pts.sort(key=lambda d: d["mvsc"])
                 morph_points = pts
 
-        is_dyn = tp in (15, 17, 18)
-        if is_dyn:
-            a_id = 616 + 3 * dyn_k
-            slot_atk = float(pm.get(a_id, 0.0))
-            slot_rel = float(pm.get(a_id + 1, 0.0))
-            slot_ar = bool(pm.get(a_id + 2, 0.0) > 0.5)
+        if tp in (15, 17, 18):
+            ar_base = 616 + 3 * dyn_k
+            slot_atk = float(pm.get(ar_base, 0.0))
+            slot_rel = float(pm.get(ar_base + 1, 0.0))
+            slot_ar_en = bool(int(round(pm.get(ar_base + 2, 0.0))))
             dyn_k += 1
         else:
             slot_atk = None
             slot_rel = None
-            slot_ar = None
+            slot_ar_en = None
 
         slots.append({
             "filter_type": tp_map[tp],
@@ -679,7 +675,7 @@ def _extract_tone_bank(pm, n_ch, morph_from_taper_db=False):
             "threshold_db": thresh,
             "attack_ms": slot_atk,
             "release_ms": slot_rel,
-            "enable_ar": slot_ar,
+            "enable_ar": slot_ar_en,
             "morph_points": morph_points,
         })
     return {
@@ -703,39 +699,78 @@ def _extract_xtc(pm, ap):
         w11_im = _get_w_arr(w_dict["W11imag"])
         w12_re = _get_w_arr(w_dict["W12real"])
         w12_im = _get_w_arr(w_dict["W12imag"])
-        w11 = [complex(r, i) for r, i in zip(w11_re, w11_im)]
-        w12 = [complex(r, i) for r, i in zip(w12_re, w12_im)]
-        lp_f = pm.get(4, 9000.0)
-        lp_o = pm.get(5, 4.0)
-        hp_f = pm.get(6, 800.0)
-        hp_o = pm.get(7, 4.0)
-        n_fir = max(1, int(round(pm.get(12, 2.0) * SR / 1000.0)))
-        tuk_a = pm.get(13, 0.2)
-        gd_pct = pm.get(14, 10.48)
-        delay = min(n_fir - 1, max(0, int(math.floor(n_fir * gd_pct / 100.0))))
-        mix = pm.get(18, 50.0) / 100.0
-        trim = 10.0 ** (pm.get(21, 0.0) / 20.0)
-        nfft = len(w12) * 2
-        half_n = nfft // 2 + 1
-        m_resp = []
-        for k in range(half_n):
-            fk = max((k * SR) / float(nfft), 1e-6)
-            m_resp.append((1.0 / (1.0 + (hp_f / fk) ** hp_o)) * (1.0 / (1.0 + (fk / lp_f) ** lp_o)))
-        win = _tukey_periodic(n_fir, tuk_a)
+        lp_f = _f32(pm.get(4, 9000.0))
+        lp_o = _f32(pm.get(5, 4.0))
+        hp_f = _f32(pm.get(6, 800.0))
+        hp_o = _f32(pm.get(7, 4.0))
+        bypass_xover = int(round(pm.get(10, 0.0))) != 0
+        bypass_fir_opt = int(round(pm.get(11, 0.0))) != 0
+        n_fir = min(128, max(1, int(math.ceil(pm.get(12, 2.0) * SR / 2000.0)) * 2 - 1))
+        tuk_a = _f32(pm.get(13, 0.2))
+        gd_pct = float(pm.get(14, 10.48))
+        delay = min(n_fir - 1, max(0, int(math.ceil(_f32(_f32(n_fir) * _f32(gd_pct) / 100.0 - 0.5)))))
+        sr_f = _f32(SR)
+        delay_f = _f32(_f32(_f32(delay) / sr_f) * sr_f)
+        mix = _f32(_f32(pm.get(18, 50.0)) / 100.0)
+        gain_trim_db = _f32(pm.get(21, 0.0))
+        trim = 1.0 if gain_trim_db == 0.0 else _f32(10.0 ** (gain_trim_db / 20.0))
 
-        spec_rl = [mix * m_resp[k] * (w12[k] if k < len(w12) else 0.0j) for k in range(half_n)]
-        spec_ll = [m_resp[k] * ((w11[k] if k < len(w11) else 0.0j) - 1.0) for k in range(half_n)]
-        td_rl = _roll_slice(_irfft(spec_rl), delay, n_fir)
-        td_ll = _roll_slice(_irfft(spec_ll), delay, n_fir)
-        win_sum = max(sum(win), 1e-12)
-        hrl_w = [float(td_rl[i] * win[i] * trim) for i in range(n_fir)]
-        dc_rl = sum(hrl_w)
-        hrl = [round(hrl_w[i] - dc_rl * (win[i] / win_sum), 12) for i in range(n_fir)]
-        hll_w = [float((mix * td_ll[i] * win[i]) * trim) for i in range(n_fir)]
-        dc_ll = sum(hll_w)
-        hll_raw = [hll_w[i] - dc_ll * (win[i] / win_sum) for i in range(n_fir)]
-        hll_raw[delay] += trim
-        hll = [round(v, 12) for v in hll_raw]
+        n2 = len(w12_re)
+        nfft = n2 * 2
+        ph_r = [0.0] * n2
+        ph_i = [0.0] * n2
+        ph_r[0] = 1.0
+        ph_i[0] = -1.0 if (delay & 1) else 1.0
+        for k in range(1, n2):
+            ang = -2.0 * math.pi * float(k) * float(delay_f) / float(nfft)
+            ph_r[k] = _f32(math.cos(ang))
+            ph_i[k] = _f32(math.sin(ang))
+
+        m_resp = [0.0] * n2
+        for k in range(1, n2):
+            if bypass_xover:
+                m_resp[k] = mix
+            else:
+                ff = _f32(_f32(k) * sr_f / _f32(nfft))
+                m_hp = _f32(1.0 / (1.0 + _f32(math.exp(_f32(hp_o * _f32(math.log(_f32(hp_f / ff))))))))
+                m_lp = _f32(1.0 - _f32(1.0 / (1.0 + _f32(math.exp(_f32(lp_o * _f32(math.log(_f32(lp_f / ff)))))))))
+                m_resp[k] = _f32(mix * _f32(m_hp * m_lp))
+
+        win = _tukey_symmetric(n_fir, tuk_a)
+
+        def _synth_one(wr, wi, is_same):
+            half_spec = [0.0j] * (n2 + 1)
+            r_last = 0.0
+            i_last = 0.0
+            for k in range(1, n2):
+                mk = m_resp[k]
+                if is_same:
+                    er = _f32(_f32(mk * wr[k]) + _f32(1.0 - mk))
+                    ei = _f32(mk * wi[k])
+                else:
+                    er = _f32(mk * wr[k])
+                    ei = _f32(mk * wi[k])
+                rk = _f32(_f32(er * ph_r[k]) - _f32(ei * ph_i[k]))
+                ik = _f32(_f32(er * ph_i[k]) + _f32(ei * ph_r[k]))
+                half_spec[k] = complex(rk, ik)
+                if k == n2 - 1:
+                    r_last = rk
+                    i_last = ik
+            half_spec[0] = complex(1.0 if is_same else 0.0, 0.0)
+            nyq = (-1.0 if i_last < 0.0 else 1.0) * _f32(math.hypot(r_last, i_last))
+            half_spec[n2] = complex(nyq, 0.0)
+
+            h1k = [_f32(v) for v in _irfft(half_spec)]
+            h_win = [_f32(h1k[i] * win[i]) for i in range(n_fir)]
+            if not bypass_fir_opt:
+                dc = _f32(_f32(sum(h1k) - sum(h_win)) / _f32(n_fir))
+                h_win = [_f32(v + dc) for v in h_win]
+            if trim != 1.0:
+                h_win = [_f32(v * trim) for v in h_win]
+            return h_win
+
+        hll = _synth_one(w11_re, w11_im, True)
+        hrl = _synth_one(w12_re, w12_im, False)
     return {
         "type": "xtc",
         "speaker_spacing_cm": float(pm.get(35, 19.0)),
@@ -817,7 +852,9 @@ def _extract_volt(pm):
 
 
 def _extract_mstk(pm, ap):
+    algo = int(round(pm.get(70, 0)))
     rel_ms = max(pm.get(62, 50.0), 5.0)
+    ovs = bool(int(round(pm.get(69, 1 if algo == 3 else 0))))
     auto = ap.get("automation", {}).get("0", {})
     auto_pids = {0: "4", 1: "29", 2: "54", 3: "79"}
     bands = []
@@ -825,6 +862,8 @@ def _extract_mstk(pm, ap):
         base = 10 + 13 * k
         pts_raw = auto.get(auto_pids[k], [])
         auto_pts = [[float(x[0]), float(x[1])] for x in pts_raw]
+        b_sat_en = bool(int(round(pm.get(71 + 2 * k, 0))))
+        b_sat_fl = int(round(pm.get(72 + 2 * k, 1)))
         bands.append({
             "enabled": bool(int(round(pm.get(base + 0, 1)))),
             "bypassed": bool(int(round(pm.get(base + 1, 0)))),
@@ -843,25 +882,35 @@ def _extract_mstk(pm, ap):
             "up_max_boost_db": float(max(pm.get(base + 9, 0.0), 0.0)),
             "exp_threshold_db": float(pm.get(base + 10, -70.0)),
             "auto_thresholds_db": auto_pts,
+            "saturation_enabled": b_sat_en,
+            "saturation_flavor": b_sat_fl,
         })
+    any_sat = any(b["saturation_enabled"] for b in bands)
+    sat_fl = next((b["saturation_flavor"] for b in bands if b["saturation_enabled"]), 1)
     return {
         "type": "mb_comp",
         "input_gain_db": float(pm.get(1, 0.0)),
         "output_gain_db": float(pm.get(2, 0.0)),
         "bandwidth_comp": bool(int(round(pm.get(3, 1)))),
-        "algo_version": int(round(pm.get(70, 0))),
+        "algo_version": algo,
         "crossover_hz": [float(pm.get(4, 200.0)), float(pm.get(6, 1000.0)), float(pm.get(8, 8000.0))],
         "crossover_orders": [float(pm.get(5, 4.0)), float(pm.get(7, 4.0)), float(pm.get(9, 4.0))],
+        "overshoot_comp": ovs,
+        "saturation_enabled": any_sat,
+        "saturation_flavor": sat_fl,
+        "max_saturation_db": 0.5,
         "bands": bands,
     }
 
 
 def _extract_cfrk(pm, channel_mask):
+    lim_en = bool(int(round(pm.get(14, 1))))
     return {
         "type": "control_freak",
         "channel_mask": int(channel_mask),
         "lookahead_samples": max(1, int(round(pm.get(7, 0.5) * SR / 1000.0))),
-        "limiter_threshold_db": float(pm.get(3, 0.0)) if int(round(pm.get(14, 1))) else 60.0,
+        "limiter_enabled": lim_en,
+        "limiter_threshold_db": float(pm.get(3, 0.0)),
         "release_ms": float(pm.get(5, 10.0)),
         "oversampling_mode": int(round(pm.get(1, 0))),
         "saturation_enabled": bool(int(round(pm.get(16, 0)))),
@@ -869,7 +918,7 @@ def _extract_cfrk(pm, channel_mask):
         "max_saturation_db": float(pm.get(17, 1.0)),
         "input_gain_db": float(pm.get(2, 0.0)) if int(round(pm.get(11, 1))) else 0.0,
         "output_gain_db": float(pm.get(8, 0.0)) if int(round(pm.get(15, 1))) else 0.0,
-        "true_peak": bool(int(round(pm.get(6, 1.0)))),
+        "true_peak": bool(int(round(pm.get(6, 1)))),
         "de_esser_hz": float(pm.get(18, 10000.0)),
         "de_esser_db": float(pm.get(19, 0.0)),
         "de_esser_q": float(pm.get(20, 1.0)),
@@ -1068,10 +1117,6 @@ def _build_safety_config(aid, plan, eff_by_name):
             xmax_m = float(max(1e-4, pm.get(cb + 2, 0.0004)))
             thard = float(pm.get(cb + 3, 135.0))
             tsoft = float(pm.get(cb + 4, 120.0))
-            mask_f_lo = float(pm.get(cb + 5, 8000.0))
-            mask_f_hi = float(pm.get(cb + 6, 12000.0))
-            mask_atk = float(max(1e-3, pm.get(cb + 7, 0.01)))
-            mask_rel = float(max(1e-3, pm.get(cb + 8, 0.1)))
             vlims = [float(pm.get(cb + 9 + k, 0.05)) for k in range(3)]
             mask_e = [float(pm.get(cb + 12 + k, v)) for k, v in enumerate((20.0, 30.0, 40.0, 60.0))]
             vlim0 = vlims[0]
@@ -1105,23 +1150,37 @@ def _build_safety_config(aid, plan, eff_by_name):
             vel_masking = None
             if ctrl_vel and (not is_tw) and vlims[0] > 0.0 and vlims[2] >= vlims[0]:
                 src_ch = sys_tweeter.get(sys_num, c)
+                cb_src = (1034 + src_ch) << 10
+                mask_f_lo = float(pm.get(cb_src + 5, 8000.0))
+                mask_f_hi = float(pm.get(cb_src + 6, 12000.0))
+                mask_atk = float(max(1e-3, pm.get(cb_src + 7, 0.01)))
+                mask_rel = float(max(1e-3, pm.get(cb_src + 8, 0.1)))
+                mask_atk_fast = float(max(1e-4, pm.get(cb_src + 27, 15.0) * 1e-3))
+                mask_atk_range = float(max(1.0, pm.get(cb_src + 28, 75.0)))
                 spl_off = None
+                ir_taps = []
                 if c < len(flow_ch_data):
                     fcd = flow_ch_data[c]
                     if src_ch != c and "TweeterResponse" in fcd:
+                        raw_ir = fcd["TweeterResponse"]
                         spl_off = _compute_band_spl_offset_db(
-                            fcd["TweeterResponse"],
+                            raw_ir,
                             float(fcd.get("TweeterGain", vfs)),
                             mask_f_lo,
                             mask_f_hi,
                         )
+                        n_ir = min(1024, len(raw_ir) // 4)
+                        ir_taps = [float(v) for v in struct.unpack(f"<{n_ir}f", raw_ir[: n_ir * 4])]
                     elif "PressureResponse" in fcd:
+                        raw_ir = fcd["PressureResponse"]
                         spl_off = _compute_band_spl_offset_db(
-                            fcd["PressureResponse"],
+                            raw_ir,
                             float(fcd.get("AnalogGain", vfs)),
                             mask_f_lo,
                             mask_f_hi,
                         )
+                        n_ir = min(1024, len(raw_ir) // 4)
+                        ir_taps = [float(v) for v in struct.unpack(f"<{n_ir}f", raw_ir[: n_ir * 4])]
                 if spl_off is None:
                     # Fallback nominal 85 dB SPL @ 0 dBFS for full-range drivers without prop 6632.
                     spl_off = 85.0
@@ -1131,8 +1190,11 @@ def _build_safety_config(aid, plan, eff_by_name):
                     "mask_band_hz": [round(mask_f_lo, 2), round(mask_f_hi, 2)],
                     "mask_attack_s": round(mask_atk, 5),
                     "mask_release_s": round(mask_rel, 5),
+                    "mask_attack_fast_s": round(mask_atk_fast, 5),
+                    "mask_attack_range_db": round(mask_atk_range, 3),
                     "source_channel": int(src_ch),
                     "spl_offset_db": round(float(spl_off), 3),
+                    "tweeter_ir": ir_taps,
                 }
 
             dname = default_names_4[c] if n_out == 4 else (default_names_2[c] if n_out == 2 else f"ch{c}")
@@ -1181,6 +1243,7 @@ def _build_safety_config(aid, plan, eff_by_name):
                     "velocity_limit_m_s": vlim0 if (ctrl_vel and not is_tw) else 0.0,
                     "max_velocity_attenuation_db": max_vel_att,
                     "velocity_band_hz": [float(vel_lo), float(vel_hi)],
+                    "band_centers_hz": [round(b, 4) for b in bands],
                     "velocity_ignore_low_band": ign_lo,
                     "velocity_ignore_high_band": ign_hi,
                     "velocity_masking": vel_masking,
@@ -1198,10 +1261,11 @@ def _build_safety_config(aid, plan, eff_by_name):
                     "uncalibrated_margin_c": 0.0,
                 },
             })
+        fast_rel_ms = float(max(1.0, pm.get(1048577, 100.0)))
         return sub, {
             "lookahead_samples": la_samp,
             "fast_attack_ms": 0.5,
-            "fast_release_ms": 100.0,
+            "fast_release_ms": fast_rel_ms,
             "thermal_release_ms": 500.0,
             "power_rail": power_rail,
             "drivers": drivers,

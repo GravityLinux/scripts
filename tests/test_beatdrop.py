@@ -294,6 +294,61 @@ class BeatdropExtractorTests(unittest.TestCase):
                 hashlib.sha256(expected["AID35.json"]).hexdigest(),
             )
 
+    def test_bitexact_dsp_and_lsm2_masking_extraction(self):
+        from gravity_firmware.beatdrop import (
+            _extract_cfrk,
+            _extract_mstk,
+            _extract_tone_bank,
+            _extract_virt_bass,
+        )
+
+        # VirtBass fractional orders without dry_delay_samples
+        vb = _extract_virt_bass({0: 1.0, 2: 115.0, 3: 6.8772, 4: 185.0, 5: 5.0753, 6: 5.0706, 9: 3.0})
+        self.assertAlmostEqual(vb["wet_hi_order"], 5.0753, places=4)
+        self.assertAlmostEqual(vb["wet_lo_order"], 5.0706, places=4)
+        self.assertNotIn("dry_delay_samples", vb)
+
+        # ToneBank per-dynamic-slot enable_ar/attack_ms/release_ms
+        tone = _extract_tone_bank(
+            {
+                14: 2.0, 15: 15.0, 16: -3.0, 17: 250.0, 18: 2.0, 19: 2.0, 20: -20.0, 21: 3.0,
+                24: 2.0, 25: 17.0, 26: 4.0, 27: 120.0, 28: 0.7, 29: 2.0, 30: -15.0, 31: 3.0,
+                616: 0.0, 617: 0.0, 618: 0.0,
+                619: 20.0, 620: 100.0, 621: 1.0,
+            },
+            n_ch=2,
+        )
+        self.assertEqual(len(tone["slots"]), 2)
+        self.assertFalse(tone["slots"][0]["enable_ar"])
+        self.assertEqual(tone["slots"][0]["attack_ms"], 0.0)
+        self.assertTrue(tone["slots"][1]["enable_ar"])
+        self.assertEqual(tone["slots"][1]["attack_ms"], 20.0)
+        self.assertEqual(tone["slots"][1]["release_ms"], 100.0)
+
+        # MbComp overshoot_comp + per-band saturation
+        mb = _extract_mstk({69: 1.0, 70: 3.0, 71: 1.0, 72: 1.0, 73: 0.0, 74: 1.0, 75: 1.0, 76: 1.0, 77: 1.0, 78: 3.0}, {})
+        self.assertTrue(mb["overshoot_comp"])
+        self.assertTrue(mb["saturation_enabled"])
+        self.assertEqual([b["saturation_enabled"] for b in mb["bands"]], [True, False, True, True])
+        self.assertEqual(mb["bands"][3]["saturation_flavor"], 3)
+
+        # ControlFreak true_peak + limiter_enabled + de-esser
+        cf = _extract_cfrk({3: -1.5, 6: 1.0, 14: 0.0, 18: 10000.0, 19: 12.0, 20: 1.0}, channel_mask=12)
+        self.assertFalse(cf["limiter_enabled"])
+        self.assertAlmostEqual(cf["limiter_threshold_db"], -1.5)
+        self.assertTrue(cf["true_peak"])
+        self.assertAlmostEqual(cf["de_esser_db"], 12.0)
+
+        # LSM2 band_centers_hz + fast_release_ms
+        with tempfile.TemporaryDirectory() as td:
+            aid_dir = _write_synthetic_aid(Path(td), "AID99", prot="lsm2")
+            outs = compile_aid_dir(aid_dir, 99)
+            cfg = json.loads(outs["AID99.json"])
+            self.assertEqual(cfg["safety"]["drivers"][0]["mechanical"]["band_centers_hz"], [160.0, 400.0, 600.0, 900.0, 2000.0])
+            vm = cfg["safety"]["drivers"][0]["mechanical"]["velocity_masking"]
+            self.assertAlmostEqual(vm["mask_attack_fast_s"], 0.015)
+            self.assertAlmostEqual(vm["mask_attack_range_db"], 75.0)
+
 
 if __name__ == "__main__":
     unittest.main()
