@@ -580,6 +580,8 @@ def _extract_virt_bass(pm, in_ch=2):
         "wet_high_hz": float(pm.get(4, 160.0)),
         "wet_lo_order": int(round(lo_ord)),
         "wet_hi_order": int(round(pm.get(5, 4.0))),
+        "wet_lo_order_f": lo_ord,
+        "wet_hi_order_f": float(pm.get(5, 4.0)),
         "harmonic_gain_db": float(pm.get(7, -15.0)),
         "low_end_blend_db": float(min(0.0, max(-100.0, pm.get(8, 0.0)))),
         "alc_enabled": bool(int(round(pm.get(0, 1)))),
@@ -606,18 +608,11 @@ def _extract_tone_bank(pm, n_ch, morph_from_taper_db=False):
         17: "dynamic_low_shelf",
         18: "dynamic_high_shelf",
     }
-    atk_ms = 50.0
-    rel_ms = 150.0
-    for a_id in range(616, 638, 3):
-        if pm.get(a_id + 2, 0.0) > 0.5:
-            atk_ms = max(pm.get(a_id, 50.0), 1.0)
-            rel_ms = max(pm.get(a_id + 1, 150.0), 5.0)
-            break
-
     grp_bypass = int(round(pm.get(1, 0)))
     ch_mute = int(round(pm.get(11, 0)))
     all_mask = (1 << n_ch) - 1
     slots = []
+    dyn_k = 0
     for slot in range(50):
         base = 14 + slot * 10
         st = int(round(pm.get(base, 0)))
@@ -662,6 +657,18 @@ def _extract_tone_bank(pm, n_ch, morph_from_taper_db=False):
                 pts.sort(key=lambda d: d["mvsc"])
                 morph_points = pts
 
+        is_dyn = tp in (15, 17, 18)
+        if is_dyn:
+            a_id = 616 + 3 * dyn_k
+            slot_atk = float(pm.get(a_id, 0.0))
+            slot_rel = float(pm.get(a_id + 1, 0.0))
+            slot_ar = bool(pm.get(a_id + 2, 0.0) > 0.5)
+            dyn_k += 1
+        else:
+            slot_atk = None
+            slot_rel = None
+            slot_ar = None
+
         slots.append({
             "filter_type": tp_map[tp],
             "channel_mask": ch_mask,
@@ -670,8 +677,9 @@ def _extract_tone_bank(pm, n_ch, morph_from_taper_db=False):
             "gain_db": gain,
             "order": order,
             "threshold_db": thresh,
-            "attack_ms": float(atk_ms) if tp in (15, 17, 18) else None,
-            "release_ms": float(rel_ms) if tp in (15, 17, 18) else None,
+            "attack_ms": slot_atk,
+            "release_ms": slot_rel,
+            "enable_ar": slot_ar,
             "morph_points": morph_points,
         })
     return {
@@ -861,6 +869,10 @@ def _extract_cfrk(pm, channel_mask):
         "max_saturation_db": float(pm.get(17, 1.0)),
         "input_gain_db": float(pm.get(2, 0.0)) if int(round(pm.get(11, 1))) else 0.0,
         "output_gain_db": float(pm.get(8, 0.0)) if int(round(pm.get(15, 1))) else 0.0,
+        "true_peak": bool(int(round(pm.get(6, 1.0)))),
+        "de_esser_hz": float(pm.get(18, 10000.0)),
+        "de_esser_db": float(pm.get(19, 0.0)),
+        "de_esser_q": float(pm.get(20, 1.0)),
     }
 
 
