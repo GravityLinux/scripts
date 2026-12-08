@@ -349,6 +349,37 @@ class BeatdropExtractorTests(unittest.TestCase):
             self.assertAlmostEqual(vm["mask_attack_fast_s"], 0.015)
             self.assertAlmostEqual(vm["mask_attack_range_db"], 75.0)
 
+    def test_apple_tls_context_and_gdmf_uses_it(self):
+        import base64
+        import ssl
+        from unittest import mock
+        from gravity_firmware import beatdrop
+
+        ctx = beatdrop._apple_tls_context()
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+
+        # Verify Apple Root CA PEM alone loads cleanly as a valid CA bundle.
+        isolated = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        isolated.load_verify_locations(cadata=beatdrop._APPLE_ROOT_CA_PEM)
+        self.assertGreaterEqual(isolated.cert_store_stats()["x509_ca"], 3)
+
+        # Verify query_apple_ota_url passes an SSLContext to urlopen.
+        payload = json.dumps({
+            "Assets": [{
+                "OSVersion": "26.6.2",
+                "__BaseURL": "https://updates.cdn-apple.com/test/",
+                "__RelativePath": "ota.zip",
+            }]
+        }).encode("utf-8")
+        fake_jwt = b"hdr." + base64.urlsafe_b64encode(payload).rstrip(b"=") + b".sig"
+        fake_resp = mock.MagicMock()
+        fake_resp.__enter__.return_value.read.return_value = fake_jwt
+        with mock.patch("urllib.request.urlopen", return_value=fake_resp) as m_open:
+            url = beatdrop.query_apple_ota_url(timeout=5)
+        self.assertEqual(url, "https://updates.cdn-apple.com/test/ota.zip")
+        self.assertIsInstance(m_open.call_args.kwargs.get("context"), ssl.SSLContext)
+
 
 if __name__ == "__main__":
     unittest.main()
