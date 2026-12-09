@@ -5,7 +5,7 @@ Reads ONLY Apple speaker tuning data files under `AID<n>/DSP/`:
   - `DSP/Graphs/builtin_speaker_out.dspg`
   - `DSP/Strips/builtin_speaker_out_general*.austrip`
   - `DSP/Strips/builtin_speaker_out_general.propstrip`
-  - `DSP/Strips/*spp3*.plist` (referenced by prop 64003)
+  - `DSP/Strips/*-appl.plist` (e.g. `*spp3*` prop 64003, `*flow*` prop 6632/6620)
 
 Supports 3-tier tuning discovery with zero external Python dependencies:
   1. Saved `audio/AID<n>/` (or `neo-board-data/audio/AID<n>/`) inside
@@ -986,18 +986,27 @@ def _extract_lsm_resonators(pm, n_ch):
 
 
 def _resolve_prop_plist(aid_dir, raw_path):
-    """Resolve a propstrip absolute macOS path inside an arbitrary local `aid_dir`."""
-    aid_dir = pathlib.Path(aid_dir)
+    """Resolve a propstrip macOS path strictly inside `aid_dir` (or sibling `aid_dir.parent`)."""
+    aid_dir = pathlib.Path(aid_dir).resolve()
     base = os.path.basename(raw_path)
-    candidates = [
-        aid_dir / "DSP" / "Strips" / base,
-        aid_dir / "DSP" / "Graphs" / base,
-    ]
+    candidates = []
+    for raw_cand in (aid_dir / "DSP" / "Strips" / base, aid_dir / "DSP" / "Graphs" / base):
+        resolved = raw_cand.resolve()
+        try:
+            resolved.relative_to(aid_dir)
+            candidates.append(resolved)
+        except ValueError:
+            pass
     prefix = "/System/Library/Audio/Tunings/"
     if raw_path.startswith(prefix):
-        rel = raw_path[len(prefix):]
-        candidates.append(aid_dir.parent / rel)
-    candidates.append(pathlib.Path(raw_path))
+        rel = pathlib.PurePosixPath(raw_path[len(prefix):])
+        if not rel.is_absolute() and ".." not in rel.parts:
+            cand = (aid_dir.parent / pathlib.Path(*rel.parts)).resolve()
+            try:
+                cand.relative_to(aid_dir.parent)
+                candidates.append(cand)
+            except ValueError:
+                pass
     for cand in candidates:
         if cand.is_file():
             return cand
@@ -1069,17 +1078,22 @@ def _build_safety_config(aid, plan, eff_by_name):
 
         lsid_scales = _extract_lsid_vi_scales(eff_by_name)
 
-        # Optional prop 6632 (`*-aufx-flow-appl.plist`) provides tweeter/woofer acoustic sensitivity
-        # used by LSM2's psychoacoustic rub-and-buzz masking curve.
+        # Prop 6632 (`*-aufx-flow-appl.plist`) provides tweeter/woofer acoustic sensitivity
+        # used by LSM2's psychoacoustic rub-and-buzz masking curve. When the board's propstrip
+        # declares prop 6632, fail closed if the referenced plist is missing rather than
+        # silently compiling a degraded config with a mismatched SHA-256.
         flow_ch_data = []
         for pr in ps.get("props", []):
             if pr.get("Number") == 6632 and "Path" in pr:
                 resolved = _resolve_prop_plist(plan["aid_dir"], pr["Path"])
-                if resolved is not None:
-                    with open(resolved, "rb") as f:
-                        flow_pl = plistlib.load(f)
-                    flow_ch_data = flow_pl.get("ChannelData", [])
-                    break
+                if resolved is None:
+                    raise FileNotFoundError(
+                        f"{aid}: missing prop 6632 plist {os.path.basename(pr['Path'])} in {plan['aid_dir']}"
+                    )
+                with open(resolved, "rb") as f:
+                    flow_pl = plistlib.load(f)
+                flow_ch_data = flow_pl.get("ChannelData", [])
+                break
 
         power_rail = None
         if ctrl_pwr:
@@ -2215,28 +2229,44 @@ def _pbzx_chunks_for_payload(client, lhoff, comp):
     return chunks
 
 
-def _required_tuning_files_complete(extracted, aid):
-    """Check whether extracted relative paths satisfy DSP/Graphs + Strips + spp3 prop64003."""
-    if "DSP/Graphs/builtin_speaker_out.dspg" not in extracted:
+def _required_tuning_files_complete(extracted, aid, required_speaker_ids=None):
+    """Check whether extracted relative paths satisfy DSP/Graphs + Strips + vendor strips + propstrip refs."""
+    dspg_data = extracted.get("DSP/Graphs/builtin_speaker_out.dspg")
+    if not dspg_data:
         return False
     if "DSP/Strips/builtin_speaker_out_general.austrip" not in extracted:
         return False
+    if required_speaker_ids:
+        for sid in required_speaker_ids:
+            if f"DSP/Strips/builtin_speaker_out_general_{sid}.austrip" not in extracted:
+                return False
     prop_data = extracted.get("DSP/Strips/builtin_speaker_out_general.propstrip")
-    if prop_data:
-        try:
-            ppl = plistlib.loads(prop_data)
-            for box in ppl.get("Boxes", []):
-                for pr in box.get("Properties", []):
-                    if pr.get("Number") == 64003 and "Path" in pr:
-                        base = os.path.basename(pr["Path"])
-                        if f"DSP/Strips/{base}" not in extracted:
-                            return False
-        except Exception:
-            pass
+    if prop_data is None:
+        # All spp3 (prop 64003) and real lsm2 (prop 6632) boards require builtin_speaker_out_general.propstrip.
+        if b"spp3" in dspg_data or b"lsm2" in dspg_data:
+            return False
+        return True
+    try:
+        ppl = plistlib.loads(prop_data)
+    except Exception:
+        return False
+    for box in ppl.get("Boxes", []):
+        for pr in box.get("Properties", []):
+            raw_path = pr.get("Path")
+            if isinstance(raw_path, str) and raw_path:
+                base = os.path.basename(raw_path)
+                if f"DSP/Strips/{base}" not in extracted and f"DSP/Graphs/{base}" not in extracted:
+                    return False
     return True
 
 
-def fetch_tuning_dir_from_apple_ota(acoustic_id, dest_dir, ota_url=None, timeout=30):
+def fetch_tuning_dir_from_apple_ota(
+    acoustic_id,
+    dest_dir,
+    ota_url=None,
+    timeout=30,
+    required_speaker_ids=None,
+):
     """Fetch ONLY `System/Library/Audio/Tunings/AID<n>/DSP/...` via HTTP Range from Apple OTA.
 
     Downloads only the few matching pbzx chunks (~2-12 MB out of ~18 GB).
@@ -2246,15 +2276,21 @@ def fetch_tuning_dir_from_apple_ota(acoustic_id, dest_dir, ota_url=None, timeout
     prefix = f"System/Library/Audio/Tunings/{aid}/"
     wanted_suffixes = (
         "DSP/Graphs/builtin_speaker_out.dspg",
-        ".austrip",
+        "DSP/Strips/builtin_speaker_out_general.austrip",
+        "DSP/Strips/builtin_speaker_out_general_0.austrip",
+        "DSP/Strips/builtin_speaker_out_general_1.austrip",
+        "DSP/Strips/builtin_speaker_out_general_2.austrip",
+        "DSP/Strips/builtin_speaker_out_general_3.austrip",
+        "DSP/Strips/builtin_speaker_out_general_4.austrip",
         "DSP/Strips/builtin_speaker_out_general.propstrip",
-        "-aufx-spp3-appl.plist",
+        "-appl.plist",
     )
 
     url = ota_url or query_apple_ota_url(timeout=timeout)
     log.info("Fetching %s speaker tunings via HTTP Range from Apple OTA", aid)
     extracted = {}
     tunings_prefix = "System/Library/Audio/Tunings/"
+    tunings_end = tunings_prefix + "\xff"
     with _RangeClient(url, timeout=timeout) as client:
         payloads, links_entry = _list_ota_entries(client)
         if not payloads:
@@ -2262,13 +2298,18 @@ def fetch_tuning_dir_from_apple_ota(acoustic_id, dest_dir, ota_url=None, timeout
 
         hardlink_map = _read_ota_links_for_aid(client, links_entry, prefix, wanted_suffixes)
         # Small/medium file buckets sit at the end of payloadv2 (sorted alphabetically within each bucket).
-        small_buckets = [p for p in reversed(payloads) if p[1] <= 180_000_000]
-        candidate_buckets = small_buckets[:10] + [p for p in reversed(payloads) if p not in small_buckets[:10]]
-        scanned_small = 0
+        # Scan all small buckets (up to 10) before stopping so optional/sibling files such as
+        # `.propstrip`, vendor `_0`/`_3` `.austrip` variants, or `*-aufx-flow-appl.plist` that
+        # reside in a later bucket than `general.austrip` are never dropped by an early break.
+        small_buckets = [p for p in reversed(payloads) if p[1] <= 180_000_000][:10]
+        candidate_buckets = small_buckets + [p for p in reversed(payloads) if p not in small_buckets]
+        min_buckets_to_scan = len(small_buckets)
+        scanned = 0
 
         for idx, comp, lhoff in candidate_buckets:
             chunks = _pbzx_chunks_for_payload(client, lhoff, comp)
             if not chunks:
+                scanned += 1
                 continue
             lo, hi = 0, len(chunks) - 1
             while lo < hi:
@@ -2279,12 +2320,21 @@ def fetch_tuning_dir_from_apple_ota(acoustic_id, dest_dir, ota_url=None, timeout
                 else:
                     hi = mid - 1
 
+            fp_lo = _probe_pbzx_chunk_first_path(client, chunks[lo][0], chunks[lo][2])
+            if fp_lo and fp_lo > tunings_end:
+                scanned += 1
+                if scanned >= min_buckets_to_scan and _required_tuning_files_complete(
+                    extracted, aid, required_speaker_ids=required_speaker_ids
+                ):
+                    break
+                continue
+
             # Fetch chunks from `lo` while they can still contain `System/Library/Audio/Tunings/`
             stream = bytearray()
-            for cidx in range(lo, min(len(chunks), lo + 4)):
+            for cidx in range(lo, min(len(chunks), lo + 32)):
                 if cidx > lo:
                     nfp = _probe_pbzx_chunk_first_path(client, chunks[cidx][0], chunks[cidx][2])
-                    if nfp and nfp > tunings_prefix + "ZZZ":
+                    if nfp and nfp > tunings_end:
                         break
                 c_off, _, c_len = chunks[cidx]
                 raw = client.get(c_off, c_off + c_len - 1)
@@ -2293,18 +2343,20 @@ def fetch_tuning_dir_from_apple_ota(acoustic_id, dest_dir, ota_url=None, timeout
                 if cidx == lo and b"Audio/Tunings/" not in dec:
                     if cidx + 1 < len(chunks):
                         nfp = _probe_pbzx_chunk_first_path(client, chunks[cidx + 1][0], chunks[cidx + 1][2])
-                        if nfp and nfp > tunings_prefix + "ZZZ":
+                        if nfp and nfp > tunings_end:
                             break
 
             found = _extract_yaa_files(bytes(stream), prefix, wanted_suffixes, hardlink_map=hardlink_map)
             if found:
                 log.info("Extracted %d tuning files for %s from payload.%03d chunk %d", len(found), aid, idx, lo)
                 extracted.update(found)
-            scanned_small += 1
-            if scanned_small >= 6 and _required_tuning_files_complete(extracted, aid):
+            scanned += 1
+            if scanned >= min_buckets_to_scan and _required_tuning_files_complete(
+                extracted, aid, required_speaker_ids=required_speaker_ids
+            ):
                 break
 
-    if not _required_tuning_files_complete(extracted, aid):
+    if not _required_tuning_files_complete(extracted, aid, required_speaker_ids=required_speaker_ids):
         raise FileNotFoundError(
             f"Could not extract complete speaker tunings for {aid} from Apple OTA "
             f"(found: {sorted(extracted)})"
@@ -2326,13 +2378,205 @@ def fetch_tuning_dir_from_apple_ota(acoustic_id, dest_dir, ota_url=None, timeout
 # High-level 3-tier orchestrator
 # ---------------------------------------------------------------------------
 
+# Embedded expected SHA-256 hashes of compiled per-model JSON configs (mirrors
+# beatdropd/src/config.rs EXPECTED_CONFIG_HASHES). Contains zero Apple tuning data.
+EXPECTED_CONFIG_HASHES = {
+    (3, None): ("5527fddd69942dbfe87572a3fb0a3914148ba1909171c29c293dd2aa79d11576",),
+    (4, None): ("10dbc79a6855bf0fdb0ffbb4e8d8a4a82197c84b3507a0aadfd8f0d80b157bd1",),
+    (5, None): ("3e795f92b635c449b202ec75a42d483fcd20bab6e02cd2a16cafff270fdf37de",),
+    (6, None): ("e309dc16b88e97a4721d05b1fd763e59c1b1a3d88e14598a99a3a6530da0dd45",),
+    (7, None): ("c42a7015f827324289f6e82ef376167292ce86ee89093f27d00757c34eb5e5fd",),
+    (8, 0): ("370fabf73846dec255d641e4433d9f41abc8739611cdbcd9496806841617a19b",),
+    (8, 3): ("b0df9db4d92a4a5d4b122948201d4320023645deb6ce328fb121c32301a9ee4c",),
+    (9, 0): ("c105ae5672ca0324771a5c8aa5c5a5fd831baf441ef7c1240c52f6114ce3680a",),
+    (9, 3): ("b2510f90b84611ea0902bc1f08c1db85b1c0e70cd4bff6cd711fe2e521d4e06c",),
+    (10, None): ("97cb0b8e23dd7fd2f9eae40ae2c5ecec6c197d485046f70357523bc3291be7db",),
+    (12, None): ("bc24824156dca673b9ad60fee6691d8b83953a4fb69aadb2bcd875c7980faff9",),
+    (13, None): ("91ce35b98961139d0228bcc76ffe2942eeb5456eb9bc8ae7b4d3c62066d388e1",),
+    (14, 0): ("988a12b40ad743d7e2c91a266998e507f6e121bb5248321de42aad4ec8277d23",),
+    (14, 3): ("bde579cccf982adb626cbf807f28afc264248d84e8a4b575401f965e42975063",),
+    (15, 0): ("3769c73dc683e0d6402bdcf63784ba8916e7cf044ec43eab7eb9042c0c07ade8",),
+    (15, 3): ("2c65b8a16c4db4af4ca475cf78758185adbef2e8c5ab5160c6eaa8f9094a3bbd",),
+    (18, None): ("1681b22eedfda85f6e443a07d6c618743f6e92b96796a92304e32c50c5aabd2f",),
+    (19, None): ("62664241d3059da43b54604ffa932ff3dec5ad306aecbfdfb406a72f94a86965",),
+    (19, 0): ("1ca2a420c921f8f5bb37ebb87cea3fcbeb8198a91f4ea83b30c1117b168e8f7c",),
+    (19, 3): ("3905daa34702c1dbecc75eaafd03dad2724b50ea3ec3ad3557b1a3203880299a",),
+    (20, None): ("dca2868d82a823d5e0be042ffcc488f70ab62b9e794e7928ac7148cf95f16ada",),
+    (21, 0): ("cdfd7a7e1690d4087a1f83959511d84a61be6b074c4c7bdd2af46d616947bfcf",),
+    (21, 3): ("106974187fe938fb4561c14520cf699ce8b855977a954d7022b00b15d094ad30",),
+    (22, None): ("5af71e054b04460162d27e95c8495047f71792b65ed424128846ae294dae490d",),
+    (22, 0): ("2b46f35c852e45212f1c0e6a105afaed0e4080c30fd37c4633cfa547fc0e09e7",),
+    (22, 3): ("346e4b91ff411379af882a1a33f2953604af89f342214b012702c7cd4162bcd4",),
+    (23, None): ("66f4a7ef89f0242cd73d01347fb7ae495ade439eb069c8cd7bd94965915eb518",),
+    (23, 0): ("a78716536a2fb6794059d72670ee057a34c3e0da95368ecd9cc8ec123587dff8",),
+    (23, 3): ("56deca1e1cecce0a702b5793bbfd8ba5e09a88d232eefc3803c62d72f5f06c22",),
+    (24, 0): ("66f3cdefe39209cb1e2aa98947f0ad7f571959baf0e6552026a6e063eaf64f59",),
+    (24, 3): ("da3b04b5d7765b4603fc9159c17015f2b0feec1358e83a7a72d820846f18cf0c",),
+    (25, None): ("60b543d6211b2936385af77acf2c544069fb56ae719dfd4b7e230a75a2689313",),
+    (25, 0): ("f77e0136ac5264dbf20cd181355144715a5695d6a539eb73fdf1d078b6f261a5",),
+    (25, 3): ("7440ff06e4cf248a23177fffe9601cebf721674badfcb0f71bb1eae5ea8a9833",),
+    (26, None): ("f9651f14aca2c426255c0bd9cf760d72a8bcaecfbb432e4b37347e3c71ce637f",),
+    (27, 0): ("5620fda94bb8266ff4439e6f3f430f14c8a3f4a23282d4e37383cdced05dd9c1",),
+    (27, 3): ("205df889b372e26439151c9093349ab0059336248309aea110f564467142c203",),
+    (28, 0): ("61490507c8f01028863516e0efa7c8b8b6978e7d541435e29de48a65cf8f7067",),
+    (28, 3): ("5aae7a79307f52eb5109830dd68e9b912a628277d157cfa719b3f10c09b27ca3",),
+    (29, None): ("56c335b5548ed589b92ec7da97802457a4ec4043d7106b9bbfce631864e46f0c",),
+    (29, 0): ("c17348e5df2a65e8cf25c56408d052f9fcd2f4b0be4f741c47c6846f056b439f",),
+    (29, 3): ("38d926fb42a2b2687d8c3ee9da54ecdd05f7c7d17525f7c49b4c6ccaee62a2f9",),
+    (30, 0): ("42020d822792eaa9b56da36de0f0962dba5a87de2292e8e171b5e7fa2a5a0329",),
+    (30, 3): ("1e9abcf352cbefc41430fd559082c4dade4dc6d6bfc0b15a3ca305e9120f785b",),
+    (31, None): ("20f66a8c55475095f742718348993476a9340f6b8dc276b9f193feaf57cda74f",),
+    (32, None): ("ebbd4890ef91ed195f588236685e9335b4f9f9692d68d43940b41910c2a40df5",),
+    (32, 0): ("34dd88a3f80416c80cd15c2b9e45b745a82858645d1d621a835b803200426b7e",),
+    (32, 3): ("c28d887e4ff11e13ec25d6f6f856cf0e873a545803e8c1eeff5e45189aa94c3c",),
+    (33, None): ("431038fe1a050542afad1a01f58afd909c7978509599e29686aa17edd2ba7b79",),
+    (33, 0): ("a79fac17bcff1fe5f78ffb1df8e1b4f8f20823094b39ead96cd61e2f7d225005",),
+    (33, 3): ("e3d9c2ab7dbcf741767945dce3033e95fe3ffea64d6dea678653ad06d9e6beab",),
+    (34, 0): ("bebc620cd316fc5229a0607aef13721ccf5ab058e5cd40bbaf9b436b521988f3",),
+    (34, 3): ("7971e969f4ea0dac48b83f31b4685f8e4d4b3e09cedc6a5352cd0b3266a33148",),
+    (35, 0): ("0fd6a08e41fa0f4900fa5bb124f882e672a038ff14115e00039bae7761957022",),
+    (35, 3): ("ac3e34bdf8016ebcf6148cdd764ccb3ec12789ac0bbe87d4467e2495c84e693c",),
+    (36, None): ("6f37faffb4c3ce4bedcc822a57c4b69d1e7450082091dfc2cc4687d11ba1a697",),
+    (36, 0): ("e8bd399df7f1b912701d1169a6afd6440c6793fe6d7ec55707e89dea621a1556",),
+    (36, 3): ("39384b7d428f63dfe56aca477c38ac8b480f872b67e88104a4b7769da32e1caf",),
+    (37, None): ("179750bd6d24c8d7a33c2e6c5424e5e9fa410b3afad7fd33c5376ac09547c008",),
+    (38, 0): ("a35679e06f9dce857b1882f97274b08497c7532b2f6092d942820fa64e504eec",),
+    (38, 3): ("13d66283c9c4c412ea41f2b31883fd4fcebeb20a6f97b199d27577b2945ffd37",),
+    (39, 0): ("3aa008dad627cd9d198a399b8a756aae517c8eee81e906553c06439f09f48275",),
+    (39, 3): ("1c8ddcd2efd952cf7212a319a8669ce6c7690915242ef14001d7ce27d00bb660",),
+    (40, 0): ("33da126678e66123f2ccc574254a326d9fcc310905138d29a28ff4e55d9ebc5d",),
+    (40, 3): ("91c928daa64d6c901b0fa3b7106cf40e6bc899567bf2005902eccf8c915cd2bb",),
+    (41, 0): ("139d148d397057296bd84d0c50288a61b60e45c070bf1e1541e7558bbe15e711",),
+    (41, 3): ("e417b58bc7c1eb5ab3711525d708b672642c5fc2a84a0e980c59dab6f3a59f84",),
+    (42, None): ("5ae16d7a6e01559c1c66cccb474c3b85f627478919dfcfb2c5cb379175742f38",),
+    (43, 0): ("d17aa5e99cd89ba4302b7fd5e53ca46c8edbe655c31a90512b07a9c1c56b8f3f",),
+    (43, 3): ("77b1a174b5639d26e93ce8634f2c48933fe065256d828a9e6f80eb38bd6315c5",),
+    (44, None): ("4d1cae03616312f0a65e1f8ea8fc15d0f2e430eee15e98bf28c17e35d43bb5db",),
+    (47, None): ("d40a161aea3e01f3c23f1f72d073f3c79c4be2ebfdab41355b69a2041c75a0d5",),
+    (47, 0): ("09c10005c58d78e40b4f25e9e41cc0d8c462c832f0b1396665b1ef1eb0c4e676",),
+    (47, 3): ("7dd85a7f95757d616fd298b887c3f52b788751063c3f5e0cb4cacd7cded204fa",),
+    (48, None): ("5e85271a942dca1b3dda60d7b200de8fe8b802a760b145c01fa8ca9aadf69ec4",),
+    (48, 0): ("8b6e1c6eb959729c275c01aa9ba4645bd5d0e8f39ca91415d3cb44bb29dc0dbe",),
+    (48, 3): ("9482d830bbeeb5b8456e3621a183b0c4a64125f9d903c9fb76fb3f7d7b06adde",),
+}
+
+
+def expected_files_for_aid(acoustic_id, expected_hashes=None):
+    """Return `{filename: (sha256_hex, ...)}` expected for `acoustic_id`."""
+    table = EXPECTED_CONFIG_HASHES if expected_hashes is None else expected_hashes
+    out = {}
+    for (aid, sid), allow in table.items():
+        if aid == acoustic_id:
+            fname = f"AID{aid}.json" if sid is None else f"AID{aid}_spk{sid}.json"
+            out[fname] = tuple(h.lower() for h in allow)
+    return out
+
+
+def has_valid_configs(output_dir, acoustic_id, expected_hashes=None):
+    """Return True iff every expected `AID<n>*.json` exists in `output_dir` with a matching SHA-256."""
+    output_dir = pathlib.Path(output_dir)
+    if not output_dir.is_dir():
+        return False
+    expected = expected_files_for_aid(acoustic_id, expected_hashes=expected_hashes)
+    if not expected:
+        return False
+    for fname, allow in expected.items():
+        path = output_dir / fname
+        if not path.is_file():
+            return False
+        try:
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return False
+        if actual not in allow:
+            return False
+    return True
+
+
+def _purge_mismatched_configs(output_dir, acoustic_id, expected_hashes=None):
+    """Delete any existing `AID<n>*.json` in `output_dir` whose SHA-256 does not match."""
+    output_dir = pathlib.Path(output_dir)
+    if not output_dir.is_dir():
+        return []
+    expected = expected_files_for_aid(acoustic_id, expected_hashes=expected_hashes)
+    removed = []
+    candidates = set()
+    for pat in (f"AID{acoustic_id}.json", f"AID{acoustic_id}_spk*.json", f"AID{acoustic_id}-*.json"):
+        candidates.update(output_dir.glob(pat))
+    for path in sorted(candidates):
+        if path.is_dir() or not (path.is_file() or path.is_symlink()):
+            continue
+        allow = expected.get(path.name)
+        try:
+            actual = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        except OSError:
+            actual = None
+        if allow is None or actual is None or actual not in allow:
+            log.warning(
+                "Deleting malformed/mismatched speaker config %s (sha256=%s, expected=%s)",
+                path,
+                actual,
+                list(allow) if allow else None,
+            )
+            try:
+                path.unlink()
+                removed.append(path)
+            except OSError as exc:
+                log.warning("Failed to delete %s: %s", path, exc)
+    return removed
+
+
+def _verify_compiled_configs(acoustic_id, compiled, expected_hashes=None):
+    """Verify compiled `{fname: bytes}` matches expected SHA-256s; return verified subset."""
+    expected = expected_files_for_aid(acoustic_id, expected_hashes=expected_hashes)
+    if not expected:
+        raise ValueError(f"AID{acoustic_id}: no expected SHA-256 hashes registered")
+    verified = {}
+    for fname, allow in sorted(expected.items()):
+        if fname not in compiled:
+            raise ValueError(
+                f"AID{acoustic_id}: missing expected compiled config {fname} "
+                f"(produced: {sorted(compiled)})"
+            )
+        raw = compiled[fname]
+        actual = hashlib.sha256(raw).hexdigest()
+        if actual not in allow:
+            raise ValueError(
+                f"AID{acoustic_id}: SHA-256 mismatch for {fname}: "
+                f"got {actual}, expected one of {list(allow)}"
+            )
+        verified[fname] = raw
+    return verified
+
+
 def _write_atomic(path, data, mode=0o644):
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_bytes(data)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    try:
+        tmp.write_bytes(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _normalize_tar_path(raw_name):
+    """Validate a tar path has no absolute prefix or '..' traversal and strip literal './' prefixes."""
+    raw = pathlib.PurePosixPath(raw_name)
+    if raw.is_absolute() or ".." in raw.parts:
+        raise ValueError(f"Invalid archive member path: {raw_name}")
+    norm = raw_name
+    while norm.startswith("./"):
+        norm = norm[2:]
+    rel = pathlib.PurePosixPath(norm)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise ValueError(f"Invalid archive member path: {raw_name}")
+    return norm, rel
 
 
 def extract_beatdrop_configs(
@@ -2344,8 +2588,14 @@ def extract_beatdrop_configs(
     fetch_apple=False,
     apple_ota_url=None,
     dt_root=pathlib.Path("/proc/device-tree"),
+    verify_hashes=True,
+    expected_hashes=None,
 ):
-    """Discover `AID<n>` tunings (Tier 1 -> Tier 2 -> Tier 3), compile, and write to `output_dir`.
+    """Discover `AID<n>` tunings (Tier 1 -> Tier 2 -> Tier 3), compile, verify SHA-256, and write to `output_dir`.
+
+    When `verify_hashes` is enabled (the default), any pre-existing `AID<n>*.json` in `output_dir`
+    with a mismatched SHA-256 is deleted before regenerating, and tiers that produce mismatched
+    configs automatically fall through to subsequent tiers (e.g., Tier 1 -> Tier 2 -> Tier 3).
 
     Returns list of `(pathlib.Path, sha256_hex)` tuples written.
     """
@@ -2356,6 +2606,28 @@ def extract_beatdrop_configs(
             f"Unable to determine acoustic-id from {dt_root}; pass --acoustic-id explicitly"
         )
 
+    output_dir = pathlib.Path(output_dir)
+    if verify_hashes:
+        _purge_mismatched_configs(output_dir, acoustic_id, expected_hashes=expected_hashes)
+
+    compiled = None
+    source_tier = None
+    last_error = None
+
+    def _try_compile_and_verify(aid_dir, tier_name):
+        nonlocal compiled, source_tier, last_error
+        try:
+            cand = compile_aid_dir(aid_dir, acoustic_id)
+            if verify_hashes:
+                cand = _verify_compiled_configs(acoustic_id, cand, expected_hashes=expected_hashes)
+            compiled = cand
+            source_tier = tier_name
+            return True
+        except Exception as exc:
+            log.warning("Tier '%s' failed for AID%s: %s", tier_name, acoustic_id, exc)
+            last_error = exc
+            return False
+
     with tempfile.TemporaryDirectory(prefix="gravity-beatdrop-") as tmpdir:
         tmp_path = pathlib.Path(tmpdir)
         if raw_dir is None and all_firmware_tar is not None:
@@ -2365,60 +2637,98 @@ def extract_beatdrop_configs(
                 aid_tag = f"AID{acoustic_id}"
                 unpack_dir = tmp_path / "raw"
                 unpack_dir.mkdir(parents=True, exist_ok=True)
-                with tarfile.open(tar_path, "r:*") as tf:
-                    wanted_prefixes = (
-                        f"audio/{aid_tag}/",
-                        f"./audio/{aid_tag}/",
-                        f"neo-board-data/audio/{aid_tag}/",
-                        f"./neo-board-data/audio/{aid_tag}/",
-                    )
-                    for member in tf.getmembers():
-                        if not member.isfile():
-                            continue
-                        norm = member.name.lstrip("./")
-                        if any(member.name.startswith(p) or norm.startswith(p.lstrip("./")) for p in wanted_prefixes):
-                            rel = pathlib.PurePosixPath(norm)
-                            if rel.is_absolute() or ".." in rel.parts:
-                                raise ValueError(f"Invalid archive member path: {member.name}")
-                            dest_file = unpack_dir / pathlib.Path(*rel.parts)
-                            dest_file.parent.mkdir(parents=True, exist_ok=True)
-                            src_f = tf.extractfile(member)
-                            if src_f is not None:
-                                dest_file.write_bytes(src_f.read())
-                raw_dir = unpack_dir
+                try:
+                    with tarfile.open(tar_path, "r:*") as tf:
+                        wanted_prefixes = (
+                            f"audio/{aid_tag}/",
+                            f"neo-board-data/audio/{aid_tag}/",
+                        )
+                        all_members = tf.getmembers()
+                        file_members = {}
+                        for m in all_members:
+                            if m.isfile():
+                                try:
+                                    m_norm, _ = _normalize_tar_path(m.name)
+                                except ValueError:
+                                    continue
+                                file_members[m.name] = m
+                                file_members[m_norm] = m
+                        for member in all_members:
+                            if not (member.isfile() or member.islnk()):
+                                continue
+                            norm, rel = _normalize_tar_path(member.name)
+                            if any(norm.startswith(p) for p in wanted_prefixes):
+                                src_member = member
+                                if member.islnk():
+                                    link_norm, _ = _normalize_tar_path(member.linkname)
+                                    src_member = file_members.get(member.linkname) or file_members.get(link_norm)
+                                    if src_member is None:
+                                        continue
+                                dest_file = unpack_dir / pathlib.Path(*rel.parts)
+                                dest_file.parent.mkdir(parents=True, exist_ok=True)
+                                src_f = tf.extractfile(src_member)
+                                if src_f is not None:
+                                    dest_file.write_bytes(src_f.read())
+                    raw_dir = unpack_dir
+                except Exception as exc:
+                    log.warning("Failed to inspect firmware archive %s for AID%s: %s", tar_path, acoustic_id, exc)
+                    last_error = exc
 
+        # Tier 1: firmware archive
         aid_dir = find_tuning_dir_in_raw(raw_dir, acoustic_id)
-        source_tier = "firmware archive"
+        if aid_dir is not None:
+            _try_compile_and_verify(aid_dir, "firmware archive")
 
-        if aid_dir is None:
+        # Tier 2: local macOS volume
+        if compiled is None:
             for candidate_root in ([macos_root] if macos_root is not None else [
                 pathlib.Path("/"),
                 pathlib.Path("/mnt/macos"),
             ]):
                 aid_dir = find_tuning_dir_in_macos(candidate_root, acoustic_id)
                 if aid_dir is not None:
-                    source_tier = f"local macOS volume ({candidate_root})"
-                    break
+                    if _try_compile_and_verify(aid_dir, f"local macOS volume ({candidate_root})"):
+                        break
 
-        if aid_dir is None:
-            if not fetch_apple:
-                raise FileNotFoundError(
-                    f"Audio tunings for AID{acoustic_id} not found in firmware archive or local macOS volume "
-                    "(pass --fetch-apple to fetch from Apple CDN)"
+        # Tier 3: Apple macOS OTA CDN
+        if compiled is None and fetch_apple:
+            req_sids = None
+            if verify_hashes:
+                table = EXPECTED_CONFIG_HASHES if expected_hashes is None else expected_hashes
+                req_sids = sorted(sid for (a, sid) in table if a == acoustic_id and sid is not None) or None
+            try:
+                aid_dir = fetch_tuning_dir_from_apple_ota(
+                    acoustic_id,
+                    tmp_path / "ota",
+                    ota_url=apple_ota_url,
+                    required_speaker_ids=req_sids,
                 )
-            aid_dir = fetch_tuning_dir_from_apple_ota(
-                acoustic_id, tmp_path / "ota", ota_url=apple_ota_url
+            except Exception as exc:
+                log.warning("Tier 'Apple macOS OTA CDN' fetch failed for AID%s: %s", acoustic_id, exc)
+                last_error = exc
+            else:
+                _try_compile_and_verify(aid_dir, "Apple macOS OTA CDN")
+
+        if compiled is None:
+            if last_error is not None:
+                raise last_error
+            raise FileNotFoundError(
+                f"Audio tunings for AID{acoustic_id} not found in firmware archive or local macOS volume "
+                "(pass --fetch-apple to fetch from Apple CDN)"
             )
-            source_tier = "Apple macOS OTA CDN"
 
-        compiled = compile_aid_dir(aid_dir, acoustic_id)
-
-    output_dir = pathlib.Path(output_dir)
     written = []
+    expected = expected_files_for_aid(acoustic_id, expected_hashes=expected_hashes) if verify_hashes else {}
     for fname, raw_json in sorted(compiled.items()):
         dest = output_dir / fname
         _write_atomic(dest, raw_json, mode=0o644)
-        digest = hashlib.sha256(raw_json).hexdigest()
+        digest = hashlib.sha256(dest.read_bytes()).hexdigest()
+        if verify_hashes and digest not in expected.get(fname, ()):
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+            raise ValueError(f"Post-write SHA-256 verification failed for {dest}: got {digest}")
         written.append((dest, digest))
         log.info("Wrote %s (sha256=%s) from %s", dest, digest[:12], source_tier)
     return written
@@ -2472,6 +2782,11 @@ def main(argv=None):
         default=pathlib.Path("/proc/device-tree"),
         help="Device tree root (default: /proc/device-tree)",
     )
+    parser.add_argument(
+        "--no-verify-hashes",
+        action="store_true",
+        help="Skip embedded SHA-256 verification (for development/qualification only)",
+    )
     args = parser.parse_args(argv)
     written = extract_beatdrop_configs(
         output_dir=args.output_dir,
@@ -2482,6 +2797,7 @@ def main(argv=None):
         fetch_apple=args.fetch_apple,
         apple_ota_url=args.apple_ota_url,
         dt_root=args.dt_root,
+        verify_hashes=not args.no_verify_hashes,
     )
     for path, digest in written:
         print(f"{digest}  {path}")

@@ -194,6 +194,7 @@ class BeatdropExtractorTests(unittest.TestCase):
                 raw_dir=raw,
                 macos_root=root / "nonexistent",
                 fetch_apple=False,
+                verify_hashes=False,
             )
             self.assertEqual(len(written), 1)
             cfg = json.loads((out_dir / "AID35.json").read_text())
@@ -214,6 +215,7 @@ class BeatdropExtractorTests(unittest.TestCase):
                 all_firmware_tar=tar_path,
                 macos_root=root / "nonexistent",
                 fetch_apple=False,
+                verify_hashes=False,
             )
             self.assertEqual({p.name for p, _ in written_neo}, {"AID44.json", "AID44_spk3.json"})
 
@@ -229,6 +231,7 @@ class BeatdropExtractorTests(unittest.TestCase):
                 raw_dir=root / "empty_raw",
                 macos_root=macos,
                 fetch_apple=False,
+                verify_hashes=False,
             )
             self.assertEqual([p.name for p, _ in written], ["AID44.json"])
 
@@ -239,6 +242,7 @@ class BeatdropExtractorTests(unittest.TestCase):
                     raw_dir=root / "empty_raw",
                     macos_root=root / "missing_macos",
                     fetch_apple=False,
+                    verify_hashes=False,
                 )
 
     def test_tier3_synthetic_ota_pbzx_yaa_and_hardlinks(self):
@@ -287,6 +291,7 @@ class BeatdropExtractorTests(unittest.TestCase):
                 macos_root=root / "nonexistent",
                 fetch_apple=True,
                 apple_ota_url=ota_zip.as_uri(),
+                verify_hashes=False,
             )
             self.assertEqual(len(written), 1)
             self.assertEqual(
@@ -379,6 +384,215 @@ class BeatdropExtractorTests(unittest.TestCase):
             url = beatdrop.query_apple_ota_url(timeout=5)
         self.assertEqual(url, "https://updates.cdn-apple.com/test/ota.zip")
         self.assertIsInstance(m_open.call_args.kwargs.get("context"), ssl.SSLContext)
+
+    def test_lsm2_prop_6632_missing_fails_closed_without_host_leak(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            aid_dir = _write_synthetic_aid(root / "isolated", "AID37", prot="lsm2")
+            strips = aid_dir / "DSP" / "Strips"
+            # Point to the real macOS path for AID37; must NOT leak from host /System/Library!
+            propstrip = {
+                "Boxes": [{
+                    "Name": "Prot",
+                    "Properties": [{
+                        "Number": 6632,
+                        "Path": "/System/Library/Audio/Tunings/AID37/DSP/Strips/aid37-aufx-flow-appl.plist",
+                    }],
+                }]
+            }
+            (strips / "builtin_speaker_out_general.propstrip").write_bytes(plistlib.dumps(propstrip))
+            with self.assertRaises(FileNotFoundError):
+                compile_aid_dir(aid_dir, 37)
+
+            # Once present inside aid_dir, compilation succeeds and includes tweeter_ir.
+            ir_bytes = struct.pack("<8f", 0.1, 0.2, 0.3, 0.4, 0.3, 0.2, 0.1, 0.0)
+            flow_pl = {"ChannelData": [{"PressureResponse": ir_bytes}, {"PressureResponse": ir_bytes}]}
+            (strips / "aid37-aufx-flow-appl.plist").write_bytes(plistlib.dumps(flow_pl))
+            compiled = compile_aid_dir(aid_dir, 37)
+            cfg = json.loads(compiled["AID37.json"])
+            self.assertEqual(len(cfg["safety"]["drivers"][0]["mechanical"]["velocity_masking"]["tweeter_ir"]), 8)
+
+    def test_tier3_ota_extracts_flow_plist_and_late_buckets_past_6(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ref_dir = _write_synthetic_aid(root / "ref", "AID37", prot="lsm2", with_spk_variant=True)
+            strips = ref_dir / "DSP" / "Strips"
+            propstrip = {
+                "Boxes": [{
+                    "Name": "Prot",
+                    "Properties": [{
+                        "Number": 6632,
+                        "Path": "/System/Library/Audio/Tunings/AID37/DSP/Strips/aid37-aufx-flow-appl.plist",
+                    }],
+                }]
+            }
+            (strips / "builtin_speaker_out_general.propstrip").write_bytes(plistlib.dumps(propstrip))
+            ir_bytes = struct.pack("<8f", 0.25, 0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0)
+            flow_pl = {"ChannelData": [{"TweeterResponse": ir_bytes}, {"TweeterResponse": ir_bytes}]}
+            (strips / "aid37-aufx-flow-appl.plist").write_bytes(plistlib.dumps(flow_pl))
+            expected = compile_aid_dir(ref_dir, 37)
+            exp_hashes = {
+                (37, None): (hashlib.sha256(expected["AID37.json"]).hexdigest(),),
+                (37, 3): (hashlib.sha256(expected["AID37_spk3.json"]).hexdigest(),),
+            }
+
+            dspg = (ref_dir / "DSP" / "Graphs" / "builtin_speaker_out.dspg").read_bytes()
+            prop = (strips / "builtin_speaker_out_general.propstrip").read_bytes()
+            austrip = (strips / "builtin_speaker_out_general.austrip").read_bytes()
+            austrip3 = (strips / "builtin_speaker_out_general_3.austrip").read_bytes()
+            flow = (strips / "aid37-aufx-flow-appl.plist").read_bytes()
+
+            # Place dspg + general.austrip in early buckets (scan #3..4), and put propstrip,
+            # flow plist, and _3.austrip in bucket #11 (payload.041, PAST min_buckets_to_scan=10!).
+            ota_zip = root / "late_bucket_ota.zip"
+            dummy = _build_yaa_record("System/Applications/Dummy.txt", b"x")
+            with zipfile.ZipFile(ota_zip, "w") as zf:
+                for pnum in (52, 51, 50, 47, 46, 45, 44, 43):
+                    zf.writestr(f"AssetData/payloadv2/payload.{pnum:03d}", _build_pbzx([dummy]), compress_type=zipfile.ZIP_STORED)
+                zf.writestr(
+                    "AssetData/payloadv2/payload.049",
+                    _build_pbzx([_build_yaa_record("System/Library/Audio/Tunings/AID37/DSP/Graphs/builtin_speaker_out.dspg", dspg)]),
+                    compress_type=zipfile.ZIP_STORED,
+                )
+                zf.writestr(
+                    "AssetData/payloadv2/payload.048",
+                    _build_pbzx([_build_yaa_record("System/Library/Audio/Tunings/AID37/DSP/Strips/builtin_speaker_out_general.austrip", austrip)]),
+                    compress_type=zipfile.ZIP_STORED,
+                )
+                zf.writestr(
+                    "AssetData/payloadv2/payload.041",
+                    _build_pbzx([
+                        _build_yaa_record("System/Library/Audio/Tunings/AID37/DSP/Strips/builtin_speaker_out_general.propstrip", prop)
+                        + _build_yaa_record("System/Library/Audio/Tunings/AID37/DSP/Strips/aid37-aufx-flow-appl.plist", flow)
+                        + _build_yaa_record("System/Library/Audio/Tunings/AID37/DSP/Strips/builtin_speaker_out_general_3.austrip", austrip3)
+                    ]),
+                    compress_type=zipfile.ZIP_STORED,
+                )
+
+            out = root / "out"
+            written = extract_beatdrop_configs(
+                output_dir=out,
+                acoustic_id=37,
+                raw_dir=None,
+                macos_root=root / "nonexistent",
+                fetch_apple=True,
+                apple_ota_url=ota_zip.as_uri(),
+                verify_hashes=True,
+                expected_hashes=exp_hashes,
+            )
+            self.assertEqual({p.name for p, _ in written}, {"AID37.json", "AID37_spk3.json"})
+
+    def test_hash_mismatch_deletes_stale_config_and_regenerates_with_tier_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Good tunings in Tier 2 (macos_root), stale/bad tunings in Tier 1 (raw_dir)
+            good_macos = root / "macos"
+            good_dir = _write_synthetic_aid(good_macos / "System" / "Library" / "Audio" / "Tunings", "AID37", prot="lsm2")
+            good_bytes = compile_aid_dir(good_dir, 37)["AID37.json"]
+            good_hash = hashlib.sha256(good_bytes).hexdigest()
+            exp_hashes = {(37, None): (good_hash,)}
+
+            bad_raw = root / "bad_raw"
+            bad_dir = _write_synthetic_aid(bad_raw / "audio", "AID37", prot="lsm2")
+            # Perturb a parameter so Tier 1 compiles to a mismatched hash
+            strip_p = bad_dir / "DSP" / "Strips" / "builtin_speaker_out_general.austrip"
+            strip_obj = plistlib.loads(strip_p.read_bytes())
+            strip_obj["strips"][0]["effects"][0]["aupreset"] = _make_aupreset({1024 + i: -60.0 + i * 3.0 for i in range(17)})
+            strip_p.write_bytes(plistlib.dumps(strip_obj))
+
+            out = root / "state"
+            out.mkdir()
+            stale = out / "AID37.json"
+            stale.write_bytes(b'{"stale":"buggy"}')
+
+            # Case 1: Tier 1 mismatches -> falls through to Tier 2 -> deletes stale and regenerates good!
+            written = extract_beatdrop_configs(
+                output_dir=out,
+                acoustic_id=37,
+                raw_dir=bad_raw,
+                macos_root=good_macos,
+                fetch_apple=False,
+                verify_hashes=True,
+                expected_hashes=exp_hashes,
+            )
+            self.assertEqual(len(written), 1)
+            self.assertEqual(hashlib.sha256(stale.read_bytes()).hexdigest(), good_hash)
+
+            # Case 2: Put stale config back and provide ONLY mismatched Tier 1 -> stale MUST be deleted!
+            stale.write_bytes(b'{"stale":"buggy2"}')
+            with self.assertRaises(ValueError):
+                extract_beatdrop_configs(
+                    output_dir=out,
+                    acoustic_id=37,
+                    raw_dir=bad_raw,
+                    macos_root=root / "nonexistent",
+                    fetch_apple=False,
+                    verify_hashes=True,
+                    expected_hashes=exp_hashes,
+                )
+            self.assertFalse(stale.exists())
+
+    def test_tier1_tarball_hardlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            aid_dir = _write_synthetic_aid(src / "audio", "AID44", prot="lsm2")
+            expected = compile_aid_dir(aid_dir, 44)
+            exp_hashes = {(44, None): (hashlib.sha256(expected["AID44.json"]).hexdigest(),)}
+
+            tar_path = root / "all_firmware.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                dspg = aid_dir / "DSP" / "Graphs" / "builtin_speaker_out.dspg"
+                austrip = aid_dir / "DSP" / "Strips" / "builtin_speaker_out_general.austrip"
+                tf.add(dspg, arcname="audio/AID44/DSP/Graphs/builtin_speaker_out.dspg")
+                # Store austrip under another path and hardlink AID44's austrip to it
+                tf.add(austrip, arcname="audio/shared/general.austrip")
+                lnk = tarfile.TarInfo("audio/AID44/DSP/Strips/builtin_speaker_out_general.austrip")
+                lnk.type = tarfile.LNKTYPE
+                lnk.linkname = "audio/shared/general.austrip"
+                tf.addfile(lnk)
+
+            out = root / "out"
+            written = extract_beatdrop_configs(
+                output_dir=out,
+                acoustic_id=44,
+                all_firmware_tar=tar_path,
+                macos_root=root / "nonexistent",
+                fetch_apple=False,
+                verify_hashes=True,
+                expected_hashes=exp_hashes,
+            )
+            self.assertEqual([p.name for p, _ in written], ["AID44.json"])
+
+    def test_tar_path_normalization_and_corrupt_tar_fallback(self):
+        from gravity_firmware.beatdrop import _normalize_tar_path, has_valid_configs
+
+        self.assertEqual(_normalize_tar_path("././audio/AID37/a")[0], "audio/AID37/a")
+        for bad in ("/audio/AID37/a", "../../audio/AID37/a", "audio/../etc/passwd"):
+            with self.assertRaises(ValueError):
+                _normalize_tar_path(bad)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            corrupt_tar = root / "corrupt.tar.gz"
+            corrupt_tar.write_bytes(b"not a tar archive")
+            good_macos = root / "macos"
+            good_dir = _write_synthetic_aid(good_macos / "System" / "Library" / "Audio" / "Tunings", "AID37", prot="lsm2")
+            good_hash = hashlib.sha256(compile_aid_dir(good_dir, 37)["AID37.json"]).hexdigest()
+            exp_hashes = {(37, None): (good_hash,)}
+            out = root / "out"
+            self.assertFalse(has_valid_configs(out, 37, expected_hashes=exp_hashes))
+            written = extract_beatdrop_configs(
+                output_dir=out,
+                acoustic_id=37,
+                all_firmware_tar=corrupt_tar,
+                macos_root=good_macos,
+                fetch_apple=False,
+                verify_hashes=True,
+                expected_hashes=exp_hashes,
+            )
+            self.assertEqual([p.name for p, _ in written], ["AID37.json"])
+            self.assertTrue(has_valid_configs(out, 37, expected_hashes=exp_hashes))
 
 
 if __name__ == "__main__":

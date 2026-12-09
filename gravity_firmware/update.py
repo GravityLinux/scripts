@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: MIT
 import json
+import logging
 import pathlib
 import subprocess
 import tempfile
 
 from .als import collect_saved_als
-from .beatdrop import extract_beatdrop_configs
+from .beatdrop import detect_acoustic_id, extract_beatdrop_configs, has_valid_configs
 from .core import FWPackage
 from .profiles import available_profiles, collect
+
+log = logging.getLogger("gravity_firmware.update")
 
 
 def update_firmware(source, dest, machine=None, open_firmware=None,
@@ -50,14 +53,24 @@ def update_firmware(source, dest, machine=None, open_firmware=None,
             if als_files:
                 package.add_files(als_files)
         if beatdrop_out is not None:
-            extract_beatdrop_configs(
-                output_dir=beatdrop_out,
-                acoustic_id=acoustic_id,
-                raw_dir=raw,
-                macos_root=macos_root,
-                fetch_apple=fetch_apple,
-                apple_ota_url=apple_ota_url,
-            )
+            resolved_aid = acoustic_id if acoustic_id is not None else detect_acoustic_id()
+            if resolved_aid is not None and has_valid_configs(beatdrop_out, resolved_aid):
+                log.info("Verified beatdropd speaker configs for AID%s already present in %s", resolved_aid, beatdrop_out)
+            else:
+                try:
+                    extract_beatdrop_configs(
+                        output_dir=beatdrop_out,
+                        acoustic_id=acoustic_id,
+                        raw_dir=raw,
+                        macos_root=macos_root,
+                        fetch_apple=fetch_apple,
+                        apple_ota_url=apple_ota_url,
+                    )
+                except Exception as exc:
+                    log.warning(
+                        "Beatdrop speaker config extraction failed (non-fatal to vendorfw): %s",
+                        exc,
+                    )
 
 
 def main():
