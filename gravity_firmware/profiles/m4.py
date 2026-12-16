@@ -22,6 +22,8 @@ log = logging.getLogger("gravity_firmware.profiles.m4")
 CAMERA_DAEMON_PATHS = (
     "usr/libexec/appleh16camerad",
     "usr/sbin/appleh16camerad",
+    "usr/libexec/appleh17camerad",
+    "usr/sbin/appleh17camerad",
 )
 
 # Qualified against appleh16camerad in macOS 26.6.2 (25G83).
