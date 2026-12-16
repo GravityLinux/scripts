@@ -28,6 +28,8 @@ ALL_EXPECTED_PROFILES = (
     "j715",
     "j773g",
     "j773s",
+    "j813",
+    "j873s",
 )
 
 M4_BOARD_SPECS = [

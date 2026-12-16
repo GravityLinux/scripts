@@ -13,7 +13,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
-from gravity_firmware.profiles import j700
+from gravity_firmware.profiles import j700, m4, m5
 from gravity_firmware.update import update_firmware
 from test_j700_firmware import cpio_files
 
@@ -29,14 +29,31 @@ def tar_files(path):
 class SwiftHandoffTests(unittest.TestCase):
     def test_swift_and_linux_firmware_match(self):
         root = Path(os.environ["GRAVITY_FIRMWARE_COMPAT_FIXTURES"])
-        for machine in ("j700", "j773g", "j713"):
+        machines = ["j700", "j773g", "j713"]
+        for extra in ("j813", "j873s"):
+            if (root / extra).is_dir():
+                machines.append(extra)
+        for machine in machines:
             with self.subTest(machine=machine), tempfile.TemporaryDirectory() as temp:
                 fixture, output = root / machine, Path(temp)
                 context = nullcontext()
+                fixture_meta_path = fixture / "fixture.json"
                 if machine == "j700":
-                    metadata = json.loads((fixture / "fixture.json").read_text())
+                    metadata = json.loads(fixture_meta_path.read_text())
                     self.assertIs(metadata["synthetic"], True)
                     context = patch.object(j700, "BLUETOOTH_SHA256", metadata["bluetooth_sha256"])
+                elif machine == "j713":
+                    isp_meta = fixture / "raw" / "isp" / "j713" / "isp-metadata.json"
+                    if isp_meta.is_file():
+                        meta = json.loads(isp_meta.read_text())
+                        if meta.get("sha256") == meta.get("sourceSHA256"):
+                            patched_isp = dict(m4.J616C_ISP_SETFILE, sha256=meta["sha256"])
+                            context = patch.dict(m4.J616C_ISP_SETFILE, patched_isp)
+                elif machine == "j813" and fixture_meta_path.is_file():
+                    metadata = json.loads(fixture_meta_path.read_text())
+                    self.assertIs(metadata["synthetic"], True)
+                    patched_isp = dict(m5.J813_ISP_SETFILE, sha256=metadata["camera_sha256"])
+                    context = patch.dict(m5.J813_ISP_SETFILE, patched_isp)
                 with context:
                     update_firmware(fixture / "source", output, machine=machine)
                 expected = fixture / "expected"
