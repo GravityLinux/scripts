@@ -8,3 +8,5 @@ __pycache__/
 *.pyc
 /15-update-m1n1\.install
 /update-m1n1\.sysconfig
+/result
+/result-*

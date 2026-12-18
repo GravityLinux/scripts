@@ -39,6 +39,12 @@ for j700/j773g layouts and the paired Swift/Linux compatibility tests.
 Fedora RPM specs and COPR integration live in Gravity's `packages` repository;
 this repository does not submit builds to the upstream Asahi Packit project.
 
+## Nix
+
+The flake provides `packages.<system>.gravity-firmware` (`gravity-fwextract`,
+`gravity-beatdrop-extract` and `share/gravity-scripts/functions.sh`) and an
+overlay.
+
 ## License
 
 Copyright The Asahi Linux Contributors
