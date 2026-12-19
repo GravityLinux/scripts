@@ -36,6 +36,8 @@ import urllib.parse
 import urllib.request
 import zlib
 
+from . import lzraven
+
 log = logging.getLogger("gravity_firmware.beatdrop")
 
 SR = 48000
@@ -100,6 +102,38 @@ ACOUSTIC_ID_DT_CANDIDATES = (
 
 GDMF_URL = "https://gdmf.apple.com/v2/assets"
 GDMF_AUDIENCE_MACOS = "60b55e25-a8ed-4f45-826c-c1495a4ccc65"
+
+# SoC compatible prefixes and Acoustic IDs pinned to macOS 27.3 (M5 / M6 family).
+# M1-M4 / A18 Pro remain pinned to macOS 26.x.
+_MACOS_27_SOC_PREFIXES = (
+    "apple,t8142",
+    "apple,t6050",
+    "apple,t6051",
+    "apple,t6052",
+    "apple,t815",
+    "apple,t606",
+)
+_MACOS_27_AIDS = frozenset((40, 41, 43, 47, 48))
+_MAX_LZRAVEN_PROBE_BYTES = 12 + 512 * 1024 + 65536
+
+
+def detect_preferred_ota_major(acoustic_id=None, dt_root=pathlib.Path("/proc/device-tree")):
+    """Return preferred macOS major version ('27' for M5/M6, '26' for M1-M4/A18 Pro)."""
+    compat_path = pathlib.Path(dt_root) / "compatible"
+    if compat_path.is_file():
+        try:
+            compats = [
+                c.decode("utf-8", "ignore")
+                for c in compat_path.read_bytes().split(b"\x00")
+                if c
+            ]
+            if any(c.startswith(_MACOS_27_SOC_PREFIXES) for c in compats):
+                return "27"
+        except OSError:
+            pass
+    if acoustic_id in _MACOS_27_AIDS:
+        return "27"
+    return "26"
 
 
 # ---------------------------------------------------------------------------
@@ -1863,18 +1897,36 @@ def _apple_tls_context():
     return ctx
 
 
-def query_apple_ota_url(timeout=20):
-    """Query Apple's public MobileAsset endpoint for the latest macOS 26.x OTA ZIP URL."""
-    body = json.dumps({
-        "ClientVersion": 2,
-        "AssetType": "com.apple.MobileAsset.MacSoftwareUpdate",
-        "AssetAudience": GDMF_AUDIENCE_MACOS,
-        "ProductVersion": "26.6.2",
-        "Build": "25G83",
-        "HWModelStr": "J700AP",
-        "ProductType": "Mac17,2",
-        "CompatibilityVersion": 20,
-    }).encode("utf-8")
+def query_apple_ota_url(timeout=20, os_major=None):
+    """Query Apple's public MobileAsset endpoint for a macOS OTA ZIP URL.
+
+    When ``os_major == "27"`` (M5/M6 family), requests and prefers macOS 27.3
+    (pbzm/LZRAVEN). Otherwise requests and prefers macOS 26.x (M1-M4/A18 Pro).
+    """
+    want_27 = str(os_major) == "27"
+    if want_27:
+        query_payload = {
+            "ClientVersion": 2,
+            "AssetType": "com.apple.MobileAsset.MacSoftwareUpdate",
+            "AssetAudience": GDMF_AUDIENCE_MACOS,
+            "ProductVersion": "27.3",
+            "Build": "26C62",
+            "HWModelStr": "J873sAP",
+            "ProductType": "Mac17,16",
+            "CompatibilityVersion": 20,
+        }
+    else:
+        query_payload = {
+            "ClientVersion": 2,
+            "AssetType": "com.apple.MobileAsset.MacSoftwareUpdate",
+            "AssetAudience": GDMF_AUDIENCE_MACOS,
+            "ProductVersion": "26.6.2",
+            "Build": "25G83",
+            "HWModelStr": "J700AP",
+            "ProductType": "Mac17,2",
+            "CompatibilityVersion": 20,
+        }
+    body = json.dumps(query_payload).encode("utf-8")
     req = urllib.request.Request(
         GDMF_URL,
         data=body,
@@ -1887,10 +1939,13 @@ def query_apple_ota_url(timeout=20):
         raise RuntimeError("Unexpected response from Apple GDMF asset service")
     payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
     obj = json.loads(base64.urlsafe_b64decode(payload_b64))
-    assets = obj.get("Assets", [])
-    # Prefer macOS 26.x (same tuning format family) if present, else first asset with URL.
-    preferred = [a for a in assets if str(a.get("OSVersion", "")).startswith("26.") and a.get("__BaseURL")]
-    candidates = preferred or [a for a in assets if a.get("__BaseURL") and a.get("__RelativePath")]
+    assets = [a for a in obj.get("Assets", []) if a.get("__BaseURL") and a.get("__RelativePath")]
+    if want_27:
+        exact = [a for a in assets if str(a.get("OSVersion", "")) == "27.3"]
+        preferred = exact or [a for a in assets if str(a.get("OSVersion", "")).startswith("27.")]
+    else:
+        preferred = [a for a in assets if str(a.get("OSVersion", "")).startswith("26.")]
+    candidates = preferred or assets
     if not candidates:
         raise RuntimeError("No macOS OTA asset URL returned by Apple GDMF")
     chosen = candidates[0]
@@ -2197,16 +2252,26 @@ def _extract_yaa_files(buf, prefix, wanted_suffixes, hardlink_map=None):
     return extracted
 
 
-def _decompress_pbzx_chunk(raw):
+def _decompress_pbzx_chunk(raw, expected_unc=None):
     if raw[:6] == b"\xfd7zXZ\x00":
         return lzma.decompress(raw)
+    if lzraven.is_lzraven_stream(raw):
+        return lzraven.decode_pbzm_chunk(raw, expected_unc=expected_unc)
     return raw
 
 
-def _probe_pbzx_chunk_first_path(client, c_off, c_len):
+def _probe_pbzx_chunk_first_path(client, c_off, c_len, expected_unc=None):
     raw = client.get(c_off, c_off + min(c_len, 65536) - 1)
     if raw[:6] == b"\xfd7zXZ\x00":
         dec = lzma.LZMADecompressor().decompress(raw, max_length=262144)
+    elif lzraven.is_lzraven_stream(raw) and not (expected_unc and c_len == expected_unc):
+        if len(raw) >= 12:
+            bhdr = struct.unpack_from("<I", raw, 8)[0]
+            if bhdr != 0:
+                first_block_end = min(c_len, _MAX_LZRAVEN_PROBE_BYTES, 12 + (bhdr >> 12))
+                if first_block_end > len(raw):
+                    raw += client.get(c_off + len(raw), c_off + first_block_end - 1)
+        dec = lzraven.decode_lzraven_prefix(raw, max_length=262144)
     else:
         dec = raw
     return _first_yaa_path(dec)
@@ -2218,7 +2283,7 @@ def _pbzx_chunks_for_payload(client, lhoff, comp):
     base = lhoff + 30 + ln + le
     end = base + comp
     magic = client.get(base, base + 11)
-    if magic[:4] != b"pbzx":
+    if magic[:4] not in (b"pbzx", lzraven.PBZM_MAGIC):
         return []
     chunks = []
     off = base + 12
@@ -2266,10 +2331,11 @@ def fetch_tuning_dir_from_apple_ota(
     ota_url=None,
     timeout=30,
     required_speaker_ids=None,
+    os_major=None,
 ):
     """Fetch ONLY `System/Library/Audio/Tunings/AID<n>/DSP/...` via HTTP Range from Apple OTA.
 
-    Downloads only the few matching pbzx chunks (~2-12 MB out of ~18 GB).
+    Downloads only the few matching pbzx/pbzm chunks (~2-12 MB out of ~18 GB).
     Returns `dest_dir / f"AID{acoustic_id}"`.
     """
     aid = f"AID{acoustic_id}"
@@ -2286,7 +2352,12 @@ def fetch_tuning_dir_from_apple_ota(
         "-appl.plist",
     )
 
-    url = ota_url or query_apple_ota_url(timeout=timeout)
+    if ota_url is not None:
+        url = ota_url
+    else:
+        if os_major is None:
+            os_major = detect_preferred_ota_major(acoustic_id=acoustic_id)
+        url = query_apple_ota_url(timeout=timeout, os_major=os_major)
     log.info("Fetching %s speaker tunings via HTTP Range from Apple OTA", aid)
     extracted = {}
     tunings_prefix = "System/Library/Audio/Tunings/"
@@ -2314,13 +2385,13 @@ def fetch_tuning_dir_from_apple_ota(
             lo, hi = 0, len(chunks) - 1
             while lo < hi:
                 mid = (lo + hi + 1) // 2
-                fp = _probe_pbzx_chunk_first_path(client, chunks[mid][0], chunks[mid][2])
+                fp = _probe_pbzx_chunk_first_path(client, chunks[mid][0], chunks[mid][2], chunks[mid][1])
                 if fp and fp <= tunings_prefix:
                     lo = mid
                 else:
                     hi = mid - 1
 
-            fp_lo = _probe_pbzx_chunk_first_path(client, chunks[lo][0], chunks[lo][2])
+            fp_lo = _probe_pbzx_chunk_first_path(client, chunks[lo][0], chunks[lo][2], chunks[lo][1])
             if fp_lo and fp_lo > tunings_end:
                 scanned += 1
                 if scanned >= min_buckets_to_scan and _required_tuning_files_complete(
@@ -2333,16 +2404,18 @@ def fetch_tuning_dir_from_apple_ota(
             stream = bytearray()
             for cidx in range(lo, min(len(chunks), lo + 32)):
                 if cidx > lo:
-                    nfp = _probe_pbzx_chunk_first_path(client, chunks[cidx][0], chunks[cidx][2])
+                    nfp = _probe_pbzx_chunk_first_path(client, chunks[cidx][0], chunks[cidx][2], chunks[cidx][1])
                     if nfp and nfp > tunings_end:
                         break
-                c_off, _, c_len = chunks[cidx]
+                c_off, c_unc, c_len = chunks[cidx]
                 raw = client.get(c_off, c_off + c_len - 1)
-                dec = _decompress_pbzx_chunk(raw)
+                dec = _decompress_pbzx_chunk(raw, expected_unc=c_unc)
                 stream.extend(dec)
                 if cidx == lo and b"Audio/Tunings/" not in dec:
                     if cidx + 1 < len(chunks):
-                        nfp = _probe_pbzx_chunk_first_path(client, chunks[cidx + 1][0], chunks[cidx + 1][2])
+                        nfp = _probe_pbzx_chunk_first_path(
+                            client, chunks[cidx + 1][0], chunks[cidx + 1][2], chunks[cidx + 1][1]
+                        )
                         if nfp and nfp > tunings_end:
                             break
 
@@ -2702,6 +2775,7 @@ def extract_beatdrop_configs(
                     tmp_path / "ota",
                     ota_url=apple_ota_url,
                     required_speaker_ids=req_sids,
+                    os_major=detect_preferred_ota_major(acoustic_id=acoustic_id, dt_root=dt_root),
                 )
             except Exception as exc:
                 log.warning("Tier 'Apple macOS OTA CDN' fetch failed for AID%s: %s", acoustic_id, exc)

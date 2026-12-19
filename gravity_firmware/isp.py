@@ -241,28 +241,36 @@ def fetch_h16_daemon_from_apple_ota(ota_url=None, timeout=60):
                 lo, hi = 0, len(chunks) - 1
                 while lo < hi:
                     mid = (lo + hi + 1) // 2
-                    fp = beatdrop._probe_pbzx_chunk_first_path(client, chunks[mid][0], chunks[mid][2])
+                    fp = beatdrop._probe_pbzx_chunk_first_path(
+                        client, chunks[mid][0], chunks[mid][2], chunks[mid][1]
+                    )
                     if fp and fp <= target_path:
                         lo = mid
                     else:
                         hi = mid - 1
-                fp_lo = beatdrop._probe_pbzx_chunk_first_path(client, chunks[lo][0], chunks[lo][2])
+                fp_lo = beatdrop._probe_pbzx_chunk_first_path(
+                    client, chunks[lo][0], chunks[lo][2], chunks[lo][1]
+                )
                 if fp_lo and fp_lo > target_path:
                     continue
                 stream = bytearray()
-                # A ~14 MB binary can span up to 2 consecutive 16 MB pbzx chunks.
-                for cidx in range(lo, min(len(chunks), lo + 3)):
+                # A ~14 MB binary can span up to 2 consecutive 16 MB pbzx or 3 8 MB pbzm chunks.
+                for cidx in range(lo, min(len(chunks), lo + 4)):
                     if cidx > lo:
-                        nfp = beatdrop._probe_pbzx_chunk_first_path(client, chunks[cidx][0], chunks[cidx][2])
+                        nfp = beatdrop._probe_pbzx_chunk_first_path(
+                            client, chunks[cidx][0], chunks[cidx][2], chunks[cidx][1]
+                        )
                         if nfp and nfp > target_path + "\xff":
                             break
-                    c_off, _, c_len = chunks[cidx]
+                    c_off, c_unc, c_len = chunks[cidx]
                     raw_chunk = client.get(c_off, c_off + c_len - 1)
-                    dec = beatdrop._decompress_pbzx_chunk(raw_chunk)
+                    dec = beatdrop._decompress_pbzx_chunk(raw_chunk, expected_unc=c_unc)
                     stream.extend(dec)
                     if cidx == lo and b"appleh16camerad" not in dec:
                         if cidx + 1 < len(chunks):
-                            nfp = beatdrop._probe_pbzx_chunk_first_path(client, chunks[cidx + 1][0], chunks[cidx + 1][2])
+                            nfp = beatdrop._probe_pbzx_chunk_first_path(
+                                client, chunks[cidx + 1][0], chunks[cidx + 1][2], chunks[cidx + 1][1]
+                            )
                             if nfp and nfp > target_path + "\xff":
                                 break
                 found = beatdrop._extract_yaa_files(bytes(stream), prefix, wanted)

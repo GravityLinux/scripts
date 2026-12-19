@@ -25,9 +25,9 @@ installs only the Python firmware tools; both support `DESTDIR` and `PREFIX`.
 Python wheels can instead be built from `pyproject.toml`; they provide the same
 package and console command. RPM builds set `INSTALL_FIRMWARE=0` for the shell
 installation and install the wheel separately.
-Manual firmware installations also need `tar` and `liblzfse` to decompress
-Apple firmware; the RPM declares these dependencies and uses Fedora's ASN.1
-library in place of the bundled fallback.
+Manual firmware installations also need `tar`, `liblzfse`, and `liblzraven` to
+decompress Apple firmware and macOS 27+ OTA payloads; the RPM declares these
+dependencies and uses Fedora's ASN.1 library in place of the bundled fallback.
 
 `gravity-fwupdate` reads the board's product number (for example `j700` or
 `j773g`) from the live device tree and passes it to `gravity-fwextract`. The
