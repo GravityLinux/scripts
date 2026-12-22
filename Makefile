@@ -2,7 +2,7 @@ PREFIX=/usr/local
 SYS_PREFIX=$(PREFIX)
 CONFIG_DIR=/etc/default
 BIN_DIR=$(PREFIX)/bin
-SCRIPTS=gravity-diagnose gravity-fwupdate update-m1n1
+SCRIPTS=gravity-diagnose gravity-fwupdate update-graviton
 ARCH_SCRIPTS=update-grub first-boot
 UNITS=first-boot.service
 MULTI_USER_WANTS=first-boot.service
@@ -56,6 +56,7 @@ uninstall-firmware:
 install: all
 	install -d $(DESTDIR)$(BIN_DIR)/
 	install -m0755 -t $(DESTDIR)$(BIN_DIR)/ $(BUILD_SCRIPTS)
+	ln -sf update-graviton $(DESTDIR)$(BIN_DIR)/update-m1n1
 	install -dD $(DESTDIR)/etc
 	install -dD $(DESTDIR)$(PREFIX)/share/gravity-scripts
 	install -m0644 -t $(DESTDIR)$(PREFIX)/share/gravity-scripts functions.sh
@@ -97,12 +98,12 @@ install-arch: install install-mkinitcpio install-macsmc-battery install-udev-hwd
 	ln -sf $(addprefix $(PREFIX)/lib/systemd/system/,$(MULTI_USER_WANTS)) \
 		$(DESTDIR)$(PREFIX)/lib/systemd/system/multi-user.target.wants/
 	install -dD $(DESTDIR)$(PREFIX)/share/libalpm/hooks
-	install -m0644 -t $(DESTDIR)$(PREFIX)/share/libalpm/hooks libalpm/hooks/95-m1n1-install.hook
+	install -m0644 -t $(DESTDIR)$(PREFIX)/share/libalpm/hooks libalpm/hooks/95-graviton-install.hook
 
 install-fedora: install install-dracut install-macsmc-battery install-udev-hwdb
 
 uninstall:
-	rm -f $(addprefix $(DESTDIR)$(BIN_DIR)/,$(SCRIPTS))
+	rm -f $(addprefix $(DESTDIR)$(BIN_DIR)/,$(SCRIPTS)) $(DESTDIR)$(BIN_DIR)/update-m1n1
 	rm -rf $(DESTDIR)$(PREFIX)/share/gravity-scripts
 
 uninstall-mkinitcpio:
@@ -124,7 +125,7 @@ uninstall-arch: uninstall-mkinitcpio uninstall-macsmc-battery uninstall-udev-hwd
 	rm -f $(addprefix $(DESTDIR)$(BIN_DIR)/,$(ARCH_SCRIPTS))
 	rm -f $(addprefix $(DESTDIR)$(PREFIX)/lib/systemd/system/,$(UNITS))
 	rm -f $(addprefix $(DESTDIR)$(PREFIX)/lib/systemd/system/multi-user.target.wants/,$(MULTI_USER_WANTS))
-	rm -f $(DESTDIR)$(PREFIX)/share/libalpm/hooks/95-m1n1-install.hook
+	rm -f $(DESTDIR)$(PREFIX)/share/libalpm/hooks/95-graviton-install.hook
 
 uninstall-fedora: uninstall-dracut uninstall-macsmc-battery uninstall-udev-hwdb
 

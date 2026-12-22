@@ -6,5 +6,7 @@ dist/
 /gravity-scripts.spec
 __pycache__/
 *.pyc
+/15-update-graviton\.install
+/update-graviton\.sysconfig
 /15-update-m1n1\.install
 /update-m1n1\.sysconfig

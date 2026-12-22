@@ -6,7 +6,7 @@ Target = usr/lib/modules/*/dtbs/*
 Target = usr/lib/gravity-boot/*
 
 [Action]
-Description = Updating m1n1 image...
+Description = Updating Graviton image...
 When = PostTransaction
-Exec = /usr/bin/update-m1n1
+Exec = /usr/bin/update-graviton
 NeedsTargets
