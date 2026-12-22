@@ -75,9 +75,9 @@ mount_sys_esp() {
 
     esp_uuid="$(get_system_esp_uuid 2>/dev/null || true)"
     if [ -e /boot/efi/.builder ] || [ -e /boot/.builder ] || [ -z "$esp_uuid" ]; then
-        if [ -e "/boot/efi/m1n1" ]; then
+        if [ -e "/boot/efi/graviton" ] || [ -e "/boot/efi/m1n1" ]; then
             bootmnt="/boot/efi"
-        elif [ -e "/boot/m1n1" ]; then
+        elif [ -e "/boot/graviton" ] || [ -e "/boot/m1n1" ]; then
             bootmnt="/boot"
         else
             warn "ESP not found and cannot determine ESP PARTUUID."

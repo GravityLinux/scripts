@@ -1,0 +1,100 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+
+set -e
+
+if [ -e /etc/default/update-graviton ]; then
+    . /etc/default/update-graviton
+elif [ -e /etc/default/update-m1n1 ]; then
+    . /etc/default/update-m1n1
+fi
+
+[ -n "$GRAVITON_UPDATE_DISABLED" ] || [ -n "$M1N1_UPDATE_DISABLED" ] && exit 0
+
+if [ -e "$(dirname "$0")"/functions.sh ]; then
+    . "$(dirname "$0")"/functions.sh
+else
+    . /usr/share/gravity-scripts/functions.sh
+fi
+
+: ${SOURCE:="/usr/lib/gravity-boot/"}
+if [ -z "$GRAVITON" ]; then
+    if [ -n "$M1N1" ]; then
+        GRAVITON="$M1N1"
+    elif [ -e "$SOURCE/graviton.bin" ]; then
+        GRAVITON="$SOURCE/graviton.bin"
+    else
+        GRAVITON="$SOURCE/m1n1.bin"
+    fi
+fi
+: ${U_BOOT:="$SOURCE/u-boot-nodtb.bin"}
+: ${TARGET:="$1"}
+if [ -z "$CONFIG" ]; then
+    if [ -e /etc/graviton.conf ]; then
+        CONFIG=/etc/graviton.conf
+    else
+        CONFIG=/etc/m1n1.conf
+    fi
+fi
+
+if [ -z "$DTBS" ]; then
+    warn "ERROR: DTBS config unset or empty, see '/etc/default/update-graviton'"
+    exit 1
+fi
+
+# If ${DTBS} is a directory expand it to include dtbs from all Apple silicon
+# macs.
+if [ -d "$DTBS" ]; then
+    DTBS="${DTBS}/apple/t6*.dtb ${DTBS}/apple/t81*.dtb"
+fi
+
+gravitonconfig=/run/graviton.conf
+>"$gravitonconfig"
+
+if [ -e "$CONFIG" ]; then
+    info "Reading Graviton config from $CONFIG:"
+    while read line; do
+        case "$line" in
+            "") ;;
+            \#*) ;;
+            chosen.*=*|display=*|mitigations=*)
+                echo "$line" >> "$gravitonconfig"
+                info "  Option: $line"
+                ;;
+            *)
+                warn "  Ignoring unknown option: $line"
+                ;;
+        esac
+    done <$CONFIG
+fi
+
+install_target() {
+    mkdir -p "$(dirname "$1")"
+    cat "$GRAVITON" $DTBS >"${1}.new"
+    gzip -c "$U_BOOT" >>"${1}.new"
+    cat "$gravitonconfig" >>"${1}.new"
+
+    if [ -e "$1" ]; then
+        # clobber "${1}.old" only if "$1" changes, use sha512sum to
+        # avoid dependency on diffutils
+        SHA512_CUR=$(sha512sum "$1"     | cut -d' ' -f1)
+        SHA512_NEW=$(sha512sum "$1.new" | cut -d' ' -f1)
+        [ "$SHA512_CUR" != "$SHA512_NEW" ] && cp --preserve=timestamps -f "$1" "${1}.old"
+    fi
+
+    mv -f "${1}.new" "$1"
+    echo "Graviton updated at ${1}"
+}
+
+if [ -n "$TARGET" ]; then
+    install_target "$TARGET"
+else
+    mount_sys_esp /run/.system-efi
+    install_target "/run/.system-efi/graviton/boot.bin"
+    # Keep legacy m1n1/boot.bin updated for existing Stage 1 installs until upgraded.
+    if [ -d "/run/.system-efi/m1n1" ]; then
+        install_target "/run/.system-efi/m1n1/boot.bin"
+    fi
+    umount /run/.system-efi
+fi
+true
