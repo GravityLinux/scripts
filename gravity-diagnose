@@ -34,13 +34,18 @@ EOF
 }
 
 firmware_versions() {
+    if [ -e /proc/device-tree/chosen/gravity,graviton-stage2-version ]; then
+        stage2=$(dt chosen/gravity,graviton-stage2-version)
+    else
+        stage2=$(dt chosen/asahi,m1n1-stage2-version)
+    fi
     cat <<EOF
 ## Firmware versions
     iBoot1:         $(dt chosen/asahi,iboot1-version)
     iBoot2:         $(dt chosen/asahi,iboot2-version)
     SFR:            $(dt chosen/asahi,system-fw-version)
     OS firmware:    $(dt chosen/asahi,os-fw-version)
-    m1n1 stage 2:   $(dt chosen/asahi,m1n1-stage2-version)
+    Graviton stage 2: $stage2
     U-Boot:         $(dt chosen/u-boot,version)
 
 EOF
@@ -154,9 +159,9 @@ package_versions() {
             mesa xorg-server pipewire kwin mutter"
     elif [ -e /etc/fedora-release ]; then
       cmd="rpm -q"
-      pkgs="bootloader alsa-ucm-asahi gravity-platform-metapackage gravity-repos
+      pkgs="gravity-bootloader alsa-ucm-asahi gravity-platform-metapackage gravity-repos
             gravity-remix-scripts tiny-dfr uboot-images-armv8 kernel-16k
-            kernel-16k-modules-extra gravity-fwupdate python3-gravity_firmware dracut-gravity update-m1n1
+            kernel-16k-modules-extra gravity-fwupdate python3-gravity_firmware dracut-gravity update-graviton
             asahi-audio speakersafetyd wireplumber pipewire mesa"
     else
       echo "Distribution not supported"
