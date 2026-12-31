@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Finalizes LUKS2 boot configuration on the first encrypted boot after
+# 99gravity-encrypt completes in-place reencryption in initramfs.
+
+set -euo pipefail
+
+ROOT_SRC="$(findmnt -n -o SOURCE / | sed 's/\[.*$//')"
+if [[ "$ROOT_SRC" != /dev/mapper/luks-* ]]; then
+  echo "gravity-encrypt-finish: root (${ROOT_SRC}) is not a luks-* mapper; exiting." >&2
+  exit 0
+fi
+
+MAPPER_NAME="${ROOT_SRC#/dev/mapper/}"
+BACKING_DEV="$(cryptsetup status "$MAPPER_NAME" | awk '/device:/ {print $2}')"
+if [ -z "$BACKING_DEV" ] || [ ! -b "$BACKING_DEV" ]; then
+  echo "gravity-encrypt-finish: could not determine backing device for ${MAPPER_NAME}" >&2
+  exit 1
+fi
+
+LUKS_UUID="$(cryptsetup luksUUID "$BACKING_DEV")"
+if [ -z "$LUKS_UUID" ]; then
+  echo "gravity-encrypt-finish: empty LUKS UUID for ${BACKING_DEV}" >&2
+  exit 1
+fi
+
+printf 'luks-%s UUID=%s none discard\n' "$LUKS_UUID" "$LUKS_UUID" > /etc/crypttab
+chmod 0600 /etc/crypttab
+if command -v restorecon >/dev/null 2>&1; then
+  restorecon -v /etc/crypttab
+fi
+
+grubby --update-kernel=ALL \
+  --remove-args="gravity.encrypt=1 rhgb" \
+  --args="rd.luks.uuid=luks-${LUKS_UUID} rd.luks.options=discard console=tty0 quiet"
+
+if command -v grub2-editenv >/dev/null 2>&1; then
+  grub2-editenv - unset gravity_encrypt_firstboot 2>/dev/null || true
+fi
+
+dracut --regenerate-all --force
+
+ROOT_FSTYPE="$(findmnt -n -o FSTYPE /)"
+if [ "$ROOT_FSTYPE" = "btrfs" ]; then
+  btrfs filesystem resize max / || true
+fi
+
+echo "gravity-encrypt-finish: LUKS2 boot configuration complete (luks-${LUKS_UUID})."
+echo "Reminder: save an off-machine LUKS2 header backup with:"
+echo "  sudo cryptsetup luksHeaderBackup ${BACKING_DEV} --header-backup-file <BACKUP_PATH>"
