@@ -77,6 +77,14 @@ install-dracut: install
 	install -m0755 -t $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-firmware dracut/modules.d/99gravity-firmware/install-gravity-firmware.sh
 	install -m0755 -t $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-firmware dracut/modules.d/99gravity-firmware/load-gravity-firmware.sh
 	install -m0755 -t $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-firmware dracut/modules.d/99gravity-firmware/module-setup.sh
+	install -m0644 -t $(DESTDIR)$(DRACUT_CONF_DIR) dracut/dracut.conf.d/99-gravity-luks.conf
+	install -dD $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-encrypt
+	install -m0755 -t $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-encrypt dracut/modules.d/99gravity-encrypt/module-setup.sh
+	install -m0755 -t $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-encrypt dracut/modules.d/99gravity-encrypt/gravity-encrypt-premount.sh
+	install -dD $(DESTDIR)$(PREFIX)/libexec
+	install -m0755 gravity-encrypt-finish $(DESTDIR)$(PREFIX)/libexec/gravity-encrypt-finish
+	install -dD $(DESTDIR)$(SYSTEMD_UNIT_DIR)
+	install -m0644 -t $(DESTDIR)$(SYSTEMD_UNIT_DIR) systemd/gravity-encrypt-finish.service
 
 install-macsmc-battery: install
 	install -dD $(DESTDIR)$(SYSTEMD_UNIT_DIR)
@@ -112,6 +120,10 @@ uninstall-mkinitcpio:
 
 uninstall-dracut:
 	rm -f $(DESTDIR)$(DRACUT_CONF_DIR)/10-gravity.conf
+	rm -f $(DESTDIR)$(DRACUT_CONF_DIR)/99-gravity-luks.conf
+	rm -rf $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-encrypt
+	rm -f $(DESTDIR)$(PREFIX)/libexec/gravity-encrypt-finish
+	rm -f $(DESTDIR)$(SYSTEMD_UNIT_DIR)/gravity-encrypt-finish.service
 
 uninstall-macsmc-battery:
 	rm -f $(DESTDIR)$(SYSTEMD_UNIT_DIR)/macsmc-battery-charge-control-end-threshold.path

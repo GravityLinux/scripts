@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+
+[Unit]
+Description=Finalize Gravity Linux first-boot LUKS2 configuration
+ConditionKernelCommandLine=gravity.encrypt=1
+ConditionPathExists=!/etc/crypttab
+After=local-fs.target systemd-udevd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/gravity-encrypt-finish
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
