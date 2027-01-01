@@ -5,7 +5,7 @@
 check() {
     if [ -n "$hostonly" ] &&
        [ ! -e /proc/device-tree/chosen/gravity,efi-system-partition ]; then
-       return 1
+       return 0
     elif [ -z "$hostonly" ]; then
         return 0
     else

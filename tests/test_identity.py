@@ -55,15 +55,19 @@ class GravityIdentityTests(unittest.TestCase):
         self.assertEqual("", result.stderr)
 
     def test_dracut_hostonly_selection(self):
-        for module in ("99gravity-firmware", "99gravity-dev-modules"):
-            relative = f"dracut/modules.d/{module}/module-setup.sh"
-            self.assertEqual(0, self.shell(relative, "hostonly=; check").returncode)
-            self.assertEqual(1, self.shell(relative, "hostonly=1; check").returncode)
-            (self.dt / "asahi,efi-system-partition").touch()
-            self.assertEqual(1, self.shell(relative, "hostonly=1; check").returncode)
-            (self.dt / "gravity,efi-system-partition").touch()
-            self.assertEqual(0, self.shell(relative, "hostonly=1; check").returncode)
-            (self.dt / "gravity,efi-system-partition").unlink()
+        fw = "dracut/modules.d/99gravity-firmware/module-setup.sh"
+        self.assertEqual(0, self.shell(fw, "hostonly=; check").returncode)
+        self.assertEqual(0, self.shell(fw, "hostonly=1; check").returncode)
+
+        dev = "dracut/modules.d/99gravity-dev-modules/module-setup.sh"
+        self.assertEqual(0, self.shell(dev, "hostonly=; check").returncode)
+        self.assertEqual(1, self.shell(dev, "hostonly=1; check").returncode)
+        (self.dt / "asahi,efi-system-partition").touch()
+        self.assertEqual(1, self.shell(dev, "hostonly=1; check").returncode)
+        (self.dt / "gravity,efi-system-partition").touch()
+        self.assertEqual(0, self.shell(dev, "hostonly=1; check").returncode)
+        (self.dt / "gravity,efi-system-partition").unlink()
+        (self.dt / "asahi,efi-system-partition").unlink()
 
 
 if __name__ == "__main__":
