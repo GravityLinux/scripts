@@ -42,6 +42,14 @@ if [ -z "$DTBS" ]; then
     exit 1
 fi
 
+# Fedora: handle broken /boot/dtb symlinks by reading the link,
+# extracting the kernel version and using the dtb directory from
+# "/usr/lib/modules/${KERNEL_VERSION}/".
+if [ -L "$DTBS" -a ! -d "$DTBS" ]; then
+    KVER=$(readlink "$DTBS" | sed -e 's/^dtb-//')
+    DTBS="/usr/lib/modules/${KVER}/dtb"
+fi
+
 # If ${DTBS} is a directory expand it to include dtbs from all Apple silicon
 # macs.
 if [ -d "$DTBS" ]; then
