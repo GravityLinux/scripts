@@ -159,10 +159,15 @@ package_versions() {
             mesa xorg-server pipewire kwin mutter"
     elif [ -e /etc/fedora-release ]; then
       cmd="rpm -q"
-      pkgs="gravity-bootloader alsa-ucm-asahi gravity-platform-metapackage gravity-repos
-            gravity-remix-scripts tiny-dfr uboot-images-armv8 kernel-16k
-            kernel-16k-modules-extra gravity-fwupdate python3-gravity_firmware dracut-gravity update-graviton
-            asahi-audio speakersafetyd wireplumber pipewire mesa"
+      pkgs="gravity-bootloader alsa-ucm-asahi gravity-platform-metapackage
+            gravity-platform-metapackage-core gravity-platform-metapackage-mesa
+            gravity-platform-metapackage-desktop gravity-repos gravity-remix-scripts tiny-dfr
+            uboot-images-armv8 kernel-16k kernel-16k-core kernel-16k-modules kernel-16k-modules-core
+            kernel-16k-modules-extra kernel-modules-extra-matched gravity-audio-j713 gravity-fwupdate
+            python3-gravity_firmware dracut-gravity update-graviton
+            asahi-audio speakersafetyd wireplumber pipewire mesa-dri-drivers mesa-vulkan-drivers
+            fex-emu fex-emu-rootfs-fedora gravity-x86 gravity-x86-mesa fex-guestos-mesa
+            steam proton-gravity-arm64"
     else
       echo "Distribution not supported"
       return
@@ -279,6 +284,8 @@ diagnose() {
         t600[012]:13.5*) ;;
         t8112:13.5*) ;;
         t602[012]:13.5*) ;;
+
+        t8132:26.6.2*) ;;
         *)
             echo
             echo "** WARNING! **"
@@ -291,30 +298,50 @@ diagnose() {
     esac
 
     if [ -e /etc/fedora-release ]; then
-        if uname -r | grep -qv '+16k$'; then
+        # Check the running kernel page size directly.
+        kcfg="/usr/lib/modules/$(uname -r)/config"
+        if [ "$(getconf PAGESIZE)" != 16384 ]; then
             echo
             echo "** WARNING! **"
             echo "Your system is not running a 16k page kernel. This is unsupported and will not"
             echo "work properly; see https://discussion.fedoraproject.org/t/87711 for how to fix."
-        elif [ ! -e /etc/sysconfig/kernel ]; then
+        elif [ -r "$kcfg" ] && ! grep -qx CONFIG_ARM64_PER_PROCESS_PAGE_SIZE=y "$kcfg"; then
+            echo
+            echo "** NOTE **"
+            echo "The running kernel ($(uname -r)) has no 4K process support (P3S): Steam and"
+            echo "x86 programs need the Gravity kernel (kernel-16k). If it is installed, restart"
+            echo "into it; otherwise run \`sudo dnf upgrade\` and restart."
+        fi
+        if [ ! -e /etc/sysconfig/kernel ]; then
             echo
             echo "** WARNING! **"
             echo "/etc/sysconfig/kernel is missing, kernel updates may not install properly"
             echo "See https://discussion.fedoraproject.org/t/87711/3 for how to fix."
-        elif grep -q DEFAULTKERNEL=kernel-core /etc/sysconfig/kernel; then
-            echo
-            echo "** WARNING! **"
-            echo "/etc/sysconfig/kernel is setting a 4k kernel as default; this is unsupported"
-            echo "and will not work properly; see https://discussion.fedoraproject.org/t/87711"
-            echo "for how to fix."
+        else
+            # grub makes a new kernel the default if its release contains the
+            # DEFAULTKERNEL type (16k) or, for kernel-core, matches no
+            # 64k/rt/auto/uki; the platform metapackage keeps 4K kernels
+            # from being installed.
+            dk="$(sed -n 's/^DEFAULTKERNEL=//p' /etc/sysconfig/kernel | tail -1)"
+            case "$dk" in
+                kernel-16k-core|kernel-16k|kernel-core) ;;
+                *)
+                    echo
+                    echo "** WARNING! **"
+                    echo "/etc/sysconfig/kernel sets DEFAULTKERNEL=$dk; new Gravity kernels may not"
+                    echo "become the boot default. Expected kernel-16k-core, kernel-16k or kernel-core."
+                    ;;
+            esac
         fi
 
-        if ! rpm -q gravity-platform-metapackage > /dev/null 2>&1; then
+        # Installs from the image carry the platform subpackages, not
+        # necessarily the base metapackage; -core is the one every install needs.
+        if ! rpm -q gravity-platform-metapackage-core > /dev/null 2>&1; then
             echo
             echo "** WARNING! **"
-            echo "The gravity-platform-metapackage package is not installed, you may be missing"
-            echo "required platform dependencies. See https://discussion.fedoraproject.org/t/95301"
-            echo "for how to fix it."
+            echo "The gravity-platform-metapackage-core package is not installed, you may be"
+            echo "missing required platform dependencies. Install it with"
+            echo "\`sudo dnf install gravity-platform-metapackage-core\`."
         fi
     fi
 }
