@@ -74,6 +74,7 @@ install-dracut: install
 	install -dD $(DESTDIR)$(DRACUT_MODULES_DIR)/91kernel-modules-gravity
 	install -m0755 -t $(DESTDIR)$(DRACUT_MODULES_DIR)/91kernel-modules-gravity dracut/modules.d/91kernel-modules-gravity/module-setup.sh
 	install -dD $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-firmware
+	install -m0755 -t $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-firmware dracut/modules.d/99gravity-firmware/dump-gravity-dmesg.sh
 	install -m0755 -t $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-firmware dracut/modules.d/99gravity-firmware/install-gravity-firmware.sh
 	install -m0755 -t $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-firmware dracut/modules.d/99gravity-firmware/load-gravity-firmware.sh
 	install -m0755 -t $(DESTDIR)$(DRACUT_MODULES_DIR)/99gravity-firmware dracut/modules.d/99gravity-firmware/module-setup.sh

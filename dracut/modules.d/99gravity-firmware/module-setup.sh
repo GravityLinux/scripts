@@ -21,7 +21,7 @@ depends() {
 
 # called by dracut
 installkernel() {
-    instmods apple-mailbox nvme-apple vfat nls_ascii nls_cp437
+    instmods apple-mailbox nvme-apple vfat nls_ascii nls_cp437 phram
 }
 
 # called by dracut
@@ -31,7 +31,9 @@ install() {
     gravityscriptsdir="/usr/share/gravity-scripts"
     inst_dir $gravityscriptsdir
     $DRACUT_CP -R -L -t "${initdir}/${gravityscriptsdir}" "${dracutsysrootdir}${gravityscriptsdir}"/*
-    inst_multiple cpio cut dirname grep mkdir modprobe mount seq sleep tr umount
+    inst_multiple awk basename cat cpio cut df dirname dmesg grep mkdir modprobe mount mv rm seq sleep sync tail tr umount
     inst_hook pre-udev 10 "${moddir}/load-gravity-firmware.sh"
+    inst_hook pre-pivot 90 "${moddir}/dump-gravity-dmesg.sh"
+    inst_hook emergency 10 "${moddir}/dump-gravity-dmesg.sh"
     inst_hook cleanup 99 "${moddir}/install-gravity-firmware.sh"
 }
